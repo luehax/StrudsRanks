@@ -1,0 +1,333 @@
+name: Build StrudsRanks JAR
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Generate Plugin Source & Config
+        run: |
+          rm -rf src target pom.xml
+          mkdir -p src/main/java/com/strudsen/ranks src/main/resources
+
+          cat << 'EOF' > src/main/resources/plugin.yml
+          name: StrudsRanks
+          version: 1.0.0
+          main: com.strudsen.ranks.StrudsRanks
+          api-version: '1.21'
+          description: OP-managed OWNER and MEDIA ranks with Sin multipliers, Home limits, and AH listing limits
+          softdepend: [DonutEconomy, StrudSMPCore, StrudsHomes]
+          commands:
+            rank:
+              description: Assign or check a player's rank (OP only)
+              usage: /rank <set|remove|check> <player> [owner|media|default]
+              permission: strudsranks.admin
+          permissions:
+            strudsranks.admin:
+              description: Manage player ranks
+              default: op
+          EOF
+
+          cat << 'EOF' > pom.xml
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.strudsen</groupId>
+              <artifactId>StrudsRanks</artifactId>
+              <version>1.0.0</version>
+              <packaging>jar</packaging>
+              <properties>
+                  <maven.compiler.source>21</maven.compiler.source>
+                  <maven.compiler.target>21</maven.compiler.target>
+                  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <repositories>
+                  <repository>
+                      <id>papermc</id>
+                      <url>https://repo.papermc.io/repository/maven-public/</url>
+                  </repository>
+              </repositories>
+              <dependencies>
+                  <dependency>
+                      <groupId>io.papermc.paper</groupId>
+                      <artifactId>paper-api</artifactId>
+                      <version>1.21.4-R0.1-SNAPSHOT</version>
+                      <scope>provided</scope>
+                  </dependency>
+              </dependencies>
+              <build>
+                  <plugins>
+                      <plugin>
+                          <groupId>org.apache.maven.plugins</groupId>
+                          <artifactId>maven-compiler-plugin</artifactId>
+                          <version>3.13.0</version>
+                      </plugin>
+                  </plugins>
+              </build>
+          </project>
+          EOF
+
+          cat << 'EOF' > src/main/java/com/strudsen/ranks/StrudsRanks.java
+          package com.strudsen.ranks;
+
+          import io.papermc.paper.chat.ChatRenderer;
+          import io.papermc.paper.event.player.AsyncChatEvent;
+          import net.kyori.adventure.audience.Audience;
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import net.kyori.adventure.text.format.TextDecoration;
+          import org.bukkit.Bukkit;
+          import org.bukkit.OfflinePlayer;
+          import org.bukkit.Sound;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.command.TabCompleter;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.player.PlayerJoinEvent;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.jetbrains.annotations.NotNull;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.util.*;
+
+          public class StrudsRanks extends JavaPlugin implements CommandExecutor, TabCompleter, Listener, ChatRenderer {
+
+              private File file;
+              private YamlConfiguration config;
+              private final Map<UUID, Rank> playerRanks = new HashMap<>();
+
+              @Override
+              public void onEnable() {
+                  this.file = new File(getDataFolder(), "ranks.yml");
+                  loadRanks();
+
+                  if (getCommand("rank") != null) {
+                      getCommand("rank").setExecutor(this);
+                      getCommand("rank").setTabCompleter(this);
+                  }
+                  getServer().getPluginManager().registerEvents(this, this);
+
+                  for (Player p : Bukkit.getOnlinePlayers()) {
+                      applyVisualTag(p);
+                  }
+                  getLogger().info("StrudsRanks enabled! OWNER and MEDIA ranks active.");
+              }
+
+              @Override
+              public void onDisable() {
+                  saveRanks();
+              }
+
+              // ==================== PUBLIC API FOR YOUR OTHER PLUGINS ====================
+              public Rank getRank(UUID uuid) {
+                  return playerRanks.getOrDefault(uuid, Rank.DEFAULT);
+              }
+
+              public String getRankName(UUID uuid) {
+                  return getRank(uuid).name();
+              }
+
+              public int getSinMultiplier(UUID uuid) {
+                  return getRank(uuid).sinMultiplier;
+              }
+
+              public int getMaxHomes(UUID uuid) {
+                  return getRank(uuid).maxHomes;
+              }
+
+              public int getMaxAuctions(UUID uuid) {
+                  return getRank(uuid).maxAuctions;
+              }
+
+              // ==================== VISUAL TAGS (CHAT & TAB LIST) ====================
+              private void applyVisualTag(Player player) {
+                  Rank rank = getRank(player.getUniqueId());
+                  Component prefix = rank.getPrefixComponent();
+                  if (rank == Rank.DEFAULT) {
+                      player.playerListName(Component.text(player.getName(), NamedTextColor.WHITE));
+                  } else {
+                      player.playerListName(prefix.append(Component.text(" " + player.getName(), NamedTextColor.WHITE)));
+                  }
+              }
+
+              @EventHandler
+              public void onJoin(PlayerJoinEvent event) {
+                  applyVisualTag(event.getPlayer());
+              }
+
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onChat(AsyncChatEvent event) {
+                  event.renderer(this);
+              }
+
+              @Override
+              public @NotNull Component render(@NotNull Player source, @NotNull Component sourceDisplayName, @NotNull Component message, @NotNull Audience viewer) {
+                  Rank rank = getRank(source.getUniqueId());
+                  Component namePart = (rank == Rank.DEFAULT)
+                          ? Component.text(source.getName(), NamedTextColor.GRAY)
+                          : rank.getPrefixComponent().append(Component.text(" " + source.getName(), NamedTextColor.WHITE));
+
+                  return namePart
+                          .append(Component.text(": ", NamedTextColor.DARK_GRAY))
+                          .append(message.color(rank == Rank.DEFAULT ? NamedTextColor.GRAY : NamedTextColor.WHITE));
+              }
+
+              // ==================== OP-ONLY /RANK COMMAND ====================
+              @Override
+              public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
+                  if (!sender.isOp() && !sender.hasPermission("strudsranks.admin")) {
+                      sender.sendMessage(Component.text("Only server OPs can manage ranks.", NamedTextColor.RED));
+                      return true;
+                  }
+
+                  if (args.length < 2) {
+                      sender.sendMessage(Component.text("Usage: /rank <set|remove|check> <player> [owner|media|default]", NamedTextColor.YELLOW));
+                      return true;
+                  }
+
+                  String sub = args[0].toLowerCase(Locale.ROOT);
+                  OfflinePlayer target = Bukkit.getOfflinePlayer(args[1]);
+                  UUID uuid = target.getUniqueId();
+                  String targetName = (target.getName() != null) ? target.getName() : args[1];
+
+                  switch (sub) {
+                      case "check" -> {
+                          Rank r = getRank(uuid);
+                          sender.sendMessage(Component.text(targetName + "'s current rank: ", NamedTextColor.YELLOW)
+                                  .append(r.getPrefixComponent())
+                                  .append(Component.text(" (" + r.sinMultiplier + "x Sins, " + r.maxHomes + " Homes, " + r.maxAuctions + " AH slots)", NamedTextColor.GRAY)));
+                      }
+                      case "remove" -> {
+                          playerRanks.remove(uuid);
+                          saveRanks();
+                          if (target.isOnline() && target.getPlayer() != null) {
+                              applyVisualTag(target.getPlayer());
+                              target.getPlayer().sendMessage(Component.text("Your rank has been reset to Default.", NamedTextColor.YELLOW));
+                          }
+                          sender.sendMessage(Component.text("Removed rank from " + targetName + ".", NamedTextColor.GREEN));
+                      }
+                      case "set" -> {
+                          if (args.length < 3) {
+                              sender.sendMessage(Component.text("Specify a rank: owner, media, or default", NamedTextColor.RED));
+                              return true;
+                          }
+                          Rank chosen;
+                          try {
+                              chosen = Rank.valueOf(args[2].toUpperCase(Locale.ROOT));
+                          } catch (IllegalArgumentException e) {
+                              sender.sendMessage(Component.text("Invalid rank! Choose: OWNER, MEDIA, or DEFAULT", NamedTextColor.RED));
+                              return true;
+                          }
+
+                          if (chosen == Rank.DEFAULT) {
+                              playerRanks.remove(uuid);
+                          } else {
+                              playerRanks.put(uuid, chosen);
+                          }
+                          saveRanks();
+
+                          if (target.isOnline() && target.getPlayer() != null) {
+                              Player online = target.getPlayer();
+                              applyVisualTag(online);
+                              online.playSound(online.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 0.9f, 1.2f);
+                              online.sendMessage(Component.text("✦ You have been granted the ", NamedTextColor.GOLD)
+                                      .append(chosen.getPrefixComponent())
+                                      .append(Component.text(" rank! (" + chosen.sinMultiplier + "x Sins, " + chosen.maxHomes + " Homes)", NamedTextColor.GOLD)));
+                          }
+                          sender.sendMessage(Component.text("Set " + targetName + "'s rank to ", NamedTextColor.GREEN)
+                                  .append(chosen.getPrefixComponent()));
+                      }
+                      default -> sender.sendMessage(Component.text("Usage: /rank <set|remove|check> <player> [owner|media|default]", NamedTextColor.YELLOW));
+                  }
+                  return true;
+              }
+
+              @Override
+              public List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command, @NotNull String alias, @NotNull String[] args) {
+                  if (!sender.isOp() && !sender.hasPermission("strudsranks.admin")) return List.of();
+                  List<String> out = new ArrayList<>();
+                  if (args.length == 1) {
+                      out.addAll(List.of("set", "remove", "check"));
+                  } else if (args.length == 2) {
+                      for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
+                  } else if (args.length == 3 && args[0].equalsIgnoreCase("set")) {
+                      out.addAll(List.of("owner", "media", "default"));
+                  }
+                  String last = args[args.length - 1].toLowerCase(Locale.ROOT);
+                  out.removeIf(s -> !s.toLowerCase(Locale.ROOT).startsWith(last));
+                  return out;
+              }
+
+              // ==================== STORAGE ====================
+              private void loadRanks() {
+                  playerRanks.clear();
+                  if (!file.exists()) {
+                      getDataFolder().mkdirs();
+                      try { file.createNewFile(); } catch (IOException ignored) {}
+                  }
+                  config = YamlConfiguration.loadConfiguration(file);
+                  for (String key : config.getKeys(false)) {
+                      try {
+                          UUID uuid = UUID.fromString(key);
+                          Rank rank = Rank.valueOf(config.getString(key, "DEFAULT").toUpperCase(Locale.ROOT));
+                          if (rank != Rank.DEFAULT) playerRanks.put(uuid, rank);
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private void saveRanks() {
+                  config = new YamlConfiguration();
+                  for (Map.Entry<UUID, Rank> entry : playerRanks.entrySet()) {
+                      config.set(entry.getKey().toString(), entry.getValue().name());
+                  }
+                  try { config.save(file); } catch (IOException e) { getLogger().severe("Failed saving ranks.yml: " + e.getMessage()); }
+              }
+
+              public enum Rank {
+                  DEFAULT(1, 10, 5),
+                  MEDIA(2, 25, 10),
+                  OWNER(4, 80, 100);
+
+                  public final int sinMultiplier;
+                  public final int maxHomes;
+                  public final int maxAuctions;
+
+                  Rank(int sinMultiplier, int maxHomes, int maxAuctions) {
+                      this.sinMultiplier = sinMultiplier;
+                      this.maxHomes = maxHomes;
+                      this.maxAuctions = maxAuctions;
+                  }
+
+                  public Component getPrefixComponent() {
+                      return switch (this) {
+                          case OWNER -> Component.text("[OWNER]", NamedTextColor.RED, TextDecoration.BOLD);
+                          case MEDIA -> Component.text("[▶ MEDIA]", NamedTextColor.LIGHT_PURPLE, TextDecoration.BOLD);
+                          default -> Component.text("[MEMBER]", NamedTextColor.GRAY);
+                      };
+                  }
+              }
+          }
+          EOF
+
+      - name: Compile JAR
+        run: mvn clean package
+
+      - name: Upload Plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrudsRanks-1.0.0
+          path: target/StrudsRanks-1.0.0.jar
