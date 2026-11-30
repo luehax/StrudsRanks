@@ -19,11 +19,11 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRanks
-          version: 1.1.3
+          version: 1.1.4
           main: com.strudsen.ranks.StrudsRanks
           api-version: '1.21'
-          description: Stackable OWNER, MEDIA, and automatic #1 BALTOP ranks with additive Sin multipliers, Home limits, and AH listing limits
-          softdepend: [DonutEconomy, StrudSMPCore, StrudsHomes]
+          description: Stackable OWNER, MEDIA, and automatic #1 BALTOP ranks synced with StrudEconomy
+          softdepend: [StrudEconomy, DonutEconomy, StrudSMPCore, StrudsHomes]
           commands:
             rank:
               description: Assign or check a player's rank (OP only)
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsRanks</artifactId>
-              <version>1.1.3</version>
+              <version>1.1.4</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -109,7 +109,6 @@ jobs:
 
           public class StrudsRanks extends JavaPlugin implements CommandExecutor, TabCompleter, Listener, ChatRenderer {
 
-              // Additive bonuses granted on top of any existing rank when holding #1 Baltop
               private static final int BALTOP_BONUS_SIN_MULT = 2;
               private static final int BALTOP_BONUS_HOMES = 80;
               private static final int BALTOP_BONUS_AUCTIONS = 50;
@@ -137,18 +136,15 @@ jobs:
                       }
                   }, 1L);
 
-                  // Check live #1 Baltop every 2 seconds (40 ticks) so rank transfers immediately
                   Bukkit.getScheduler().runTaskTimer(this, () -> refreshBaltopLeader(true), 40L, 40L);
 
-                  getLogger().info("StrudsRanks v1.1.3 enabled! Stackable #1 BALTOP (+80 homes, +50 AH, +2x Sins) active for all ranks.");
+                  getLogger().info("StrudsRanks v1.1.4 enabled! Synced with StrudEconomy.");
               }
 
               @Override
               public void onDisable() {
                   saveRanks();
               }
-
-              // ==================== AUTOMATIC #1 BALTOP SYNC (INCLUDES ALL RANKS) ====================
 
               private void refreshBaltopLeader(boolean announceChanges) {
                   UUID newLeader = findRichestPlayerUuid();
@@ -182,17 +178,16 @@ jobs:
               }
 
               private UUID findRichestPlayerUuid() {
-                  Plugin eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
+                  Plugin eco = Bukkit.getPluginManager().getPlugin("StrudEconomy");
+                  if (eco == null) eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
                   if (eco == null) return null;
 
-                  // 1. Try public getBaltopFirst() if present
                   try {
                       Method m = eco.getClass().getMethod("getBaltopFirst");
                       Object res = m.invoke(eco);
                       if (res instanceof UUID topId) return topId;
                   } catch (Exception ignored) {}
 
-                  // 2. Read DonutEconomy's live in-memory 'balances' map directly
                   try {
                       Field f = eco.getClass().getDeclaredField("balances");
                       f.setAccessible(true);
@@ -213,7 +208,6 @@ jobs:
                       }
                   } catch (Exception ignored) {}
 
-                  // 3. Fallback to balances.yml on disk
                   File balFile = new File(eco.getDataFolder(), "balances.yml");
                   if (!balFile.exists()) return null;
                   YamlConfiguration yml = YamlConfiguration.loadConfiguration(balFile);
@@ -240,8 +234,6 @@ jobs:
               public boolean isBaltopLeader(UUID uuid) {
                   return currentBaltopLeader != null && currentBaltopLeader.equals(uuid);
               }
-
-              // ==================== STACKABLE PUBLIC API FOR ALL PLUGINS ====================
 
               public Rank getRank(UUID uuid) {
                   Rank stored = getStoredRank(uuid);
@@ -281,8 +273,6 @@ jobs:
                   }
                   return total;
               }
-
-              // ==================== VISUAL TAGS (CHAT & TAB LIST) ====================
 
               private Component buildDisplayName(UUID uuid, String playerName, NamedTextColor defaultNameColor) {
                   Rank stored = getStoredRank(uuid);
@@ -328,8 +318,6 @@ jobs:
                           .append(Component.text(": ", NamedTextColor.DARK_GRAY))
                           .append(message.color(hasRankOrBaltop ? NamedTextColor.WHITE : NamedTextColor.GRAY));
               }
-
-              // ==================== OP-ONLY /RANK COMMAND ====================
 
               @Override
               public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
@@ -436,8 +424,6 @@ jobs:
                   return out;
               }
 
-              // ==================== STORAGE ====================
-
               private void loadRanks() {
                   playerRanks.clear();
                   if (!file.exists()) {
@@ -498,5 +484,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsRanks-1.1.3
-          path: target/StrudsRanks-1.1.3.jar
+          name: StrudsRanks-1.1.4
+          path: target/StrudsRanks-1.1.4.jar
