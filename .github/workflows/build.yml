@@ -19,15 +19,15 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRanks
-          version: 1.1.0
+          version: 1.1.3
           main: com.strudsen.ranks.StrudsRanks
           api-version: '1.21'
-          description: OP-managed OWNER, MEDIA, and automatic #1 BALTOP ranks with Sin multipliers, Home limits, and AH listing limits
+          description: Stackable OWNER, MEDIA, and automatic #1 BALTOP ranks with additive Sin multipliers, Home limits, and AH listing limits
           softdepend: [DonutEconomy, StrudSMPCore, StrudsHomes]
           commands:
             rank:
               description: Assign or check a player's rank (OP only)
-              usage: /rank <set|remove|check> <player> [owner|media|default]
+              usage: /rank <set|remove|check|baltop> [player] [owner|media|default]
               permission: strudsranks.admin
           permissions:
             strudsranks.admin:
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsRanks</artifactId>
-              <version>1.1.0</version>
+              <version>1.1.3</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -103,10 +103,16 @@ jobs:
 
           import java.io.File;
           import java.io.IOException;
+          import java.lang.reflect.Field;
           import java.lang.reflect.Method;
           import java.util.*;
 
           public class StrudsRanks extends JavaPlugin implements CommandExecutor, TabCompleter, Listener, ChatRenderer {
+
+              // Additive bonuses granted on top of any existing rank when holding #1 Baltop
+              private static final int BALTOP_BONUS_SIN_MULT = 2;
+              private static final int BALTOP_BONUS_HOMES = 80;
+              private static final int BALTOP_BONUS_AUCTIONS = 50;
 
               private File file;
               private YamlConfiguration config;
@@ -124,15 +130,17 @@ jobs:
                   }
                   getServer().getPluginManager().registerEvents(this, this);
 
-                  refreshBaltopLeader(false);
-                  for (Player p : Bukkit.getOnlinePlayers()) {
-                      applyVisualTag(p);
-                  }
+                  Bukkit.getScheduler().runTaskLater(this, () -> {
+                      refreshBaltopLeader(false);
+                      for (Player p : Bukkit.getOnlinePlayers()) {
+                          applyVisualTag(p);
+                      }
+                  }, 1L);
 
-                  // Re-check #1 Baltop every 5 seconds (100 ticks) so rank & golden name update automatically
-                  Bukkit.getScheduler().runTaskTimer(this, () -> refreshBaltopLeader(true), 100L, 100L);
+                  // Check live #1 Baltop every 2 seconds (40 ticks) so rank transfers immediately
+                  Bukkit.getScheduler().runTaskTimer(this, () -> refreshBaltopLeader(true), 40L, 40L);
 
-                  getLogger().info("StrudsRanks v1.1.0 enabled! OWNER (100 homes), MEDIA (40 homes), and #1 BALTOP (80 homes / 50 AH) active.");
+                  getLogger().info("StrudsRanks v1.1.3 enabled! Stackable #1 BALTOP (+80 homes, +50 AH, +2x Sins) active for all ranks.");
               }
 
               @Override
@@ -140,7 +148,7 @@ jobs:
                   saveRanks();
               }
 
-              // ==================== AUTOMATIC #1 BALTOP SYNC ====================
+              // ==================== AUTOMATIC #1 BALTOP SYNC (INCLUDES ALL RANKS) ====================
 
               private void refreshBaltopLeader(boolean announceChanges) {
                   UUID newLeader = findRichestPlayerUuid();
@@ -153,8 +161,8 @@ jobs:
                       Player prevOnline = Bukkit.getPlayer(previousLeader);
                       if (prevOnline != null && prevOnline.isOnline()) {
                           applyVisualTag(prevOnline);
-                          if (announceChanges && getStoredRank(previousLeader) == Rank.DEFAULT) {
-                              prevOnline.sendMessage(Component.text("You are no longer #1 on /baltop — your Baltop rank has been passed on.", NamedTextColor.YELLOW));
+                          if (announceChanges) {
+                              prevOnline.sendMessage(Component.text("You are no longer #1 on /baltop — your #1 Baltop bonus perks have transferred.", NamedTextColor.YELLOW));
                           }
                       }
                   }
@@ -163,11 +171,11 @@ jobs:
                       Player newOnline = Bukkit.getPlayer(newLeader);
                       if (newOnline != null && newOnline.isOnline()) {
                           applyVisualTag(newOnline);
-                          if (announceChanges && getStoredRank(newLeader) == Rank.DEFAULT) {
+                          if (announceChanges) {
                               newOnline.playSound(newOnline.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 0.9f, 1.2f);
                               newOnline.sendMessage(Component.text("✦ You are now #1 on /baltop! You unlocked the golden ", NamedTextColor.GOLD)
                                       .append(Rank.BALTOP.getPrefixComponent())
-                                      .append(Component.text(" rank (80 Homes & 50 /ah listings)!", NamedTextColor.GOLD)));
+                                      .append(Component.text(" bonus (+" + BALTOP_BONUS_HOMES + " Homes, +" + BALTOP_BONUS_AUCTIONS + " /ah slots, +" + BALTOP_BONUS_SIN_MULT + "x Sins)!", NamedTextColor.GOLD)));
                           }
                       }
                   }
@@ -177,12 +185,35 @@ jobs:
                   Plugin eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
                   if (eco == null) return null;
 
+                  // 1. Try public getBaltopFirst() if present
                   try {
                       Method m = eco.getClass().getMethod("getBaltopFirst");
                       Object res = m.invoke(eco);
                       if (res instanceof UUID topId) return topId;
                   } catch (Exception ignored) {}
 
+                  // 2. Read DonutEconomy's live in-memory 'balances' map directly
+                  try {
+                      Field f = eco.getClass().getDeclaredField("balances");
+                      f.setAccessible(true);
+                      Object mapObj = f.get(eco);
+                      if (mapObj instanceof Map<?, ?> rawMap) {
+                          UUID richest = null;
+                          long highest = 0L;
+                          for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+                              if (entry.getKey() instanceof UUID id && entry.getValue() instanceof Number num) {
+                                  long bal = num.longValue();
+                                  if (bal > highest) {
+                                      highest = bal;
+                                      richest = id;
+                                  }
+                              }
+                          }
+                          if (richest != null) return richest;
+                      }
+                  } catch (Exception ignored) {}
+
+                  // 3. Fallback to balances.yml on disk
                   File balFile = new File(eco.getDataFolder(), "balances.yml");
                   if (!balFile.exists()) return null;
                   YamlConfiguration yml = YamlConfiguration.loadConfiguration(balFile);
@@ -206,15 +237,18 @@ jobs:
                   return playerRanks.getOrDefault(uuid, Rank.DEFAULT);
               }
 
-              // ==================== PUBLIC API FOR YOUR OTHER PLUGINS ====================
+              public boolean isBaltopLeader(UUID uuid) {
+                  return currentBaltopLeader != null && currentBaltopLeader.equals(uuid);
+              }
+
+              // ==================== STACKABLE PUBLIC API FOR ALL PLUGINS ====================
 
               public Rank getRank(UUID uuid) {
                   Rank stored = getStoredRank(uuid);
-                  // Permanent staff/creator ranks (OWNER, MEDIA) keep their prefix, while Default players get BALTOP when #1
                   if (stored == Rank.OWNER || stored == Rank.MEDIA) {
                       return stored;
                   }
-                  if (currentBaltopLeader != null && currentBaltopLeader.equals(uuid)) {
+                  if (isBaltopLeader(uuid)) {
                       return Rank.BALTOP;
                   }
                   return Rank.DEFAULT;
@@ -225,41 +259,52 @@ jobs:
               }
 
               public int getSinMultiplier(UUID uuid) {
-                  int base = getRank(uuid).sinMultiplier;
-                  if (currentBaltopLeader != null && currentBaltopLeader.equals(uuid)) {
-                      return Math.max(base, Rank.BALTOP.sinMultiplier);
+                  int total = getStoredRank(uuid).sinMultiplier;
+                  if (isBaltopLeader(uuid)) {
+                      total += BALTOP_BONUS_SIN_MULT;
                   }
-                  return base;
+                  return total;
               }
 
               public int getMaxHomes(UUID uuid) {
-                  int base = getRank(uuid).maxHomes;
-                  if (currentBaltopLeader != null && currentBaltopLeader.equals(uuid)) {
-                      return Math.max(base, Rank.BALTOP.maxHomes);
+                  int total = getStoredRank(uuid).maxHomes;
+                  if (isBaltopLeader(uuid)) {
+                      total += BALTOP_BONUS_HOMES;
                   }
-                  return base;
+                  return total;
               }
 
               public int getMaxAuctions(UUID uuid) {
-                  int base = getRank(uuid).maxAuctions;
-                  if (currentBaltopLeader != null && currentBaltopLeader.equals(uuid)) {
-                      return Math.max(base, Rank.BALTOP.maxAuctions);
+                  int total = getStoredRank(uuid).maxAuctions;
+                  if (isBaltopLeader(uuid)) {
+                      total += BALTOP_BONUS_AUCTIONS;
                   }
-                  return base;
+                  return total;
               }
 
               // ==================== VISUAL TAGS (CHAT & TAB LIST) ====================
 
-              private void applyVisualTag(Player player) {
-                  Rank rank = getRank(player.getUniqueId());
-                  Component prefix = rank.getPrefixComponent();
-                  if (rank == Rank.DEFAULT) {
-                      player.playerListName(Component.text(player.getName(), NamedTextColor.WHITE));
-                  } else if (rank == Rank.BALTOP) {
-                      player.playerListName(prefix.append(Component.text(" " + player.getName(), NamedTextColor.GOLD, TextDecoration.BOLD)));
-                  } else {
-                      player.playerListName(prefix.append(Component.text(" " + player.getName(), NamedTextColor.WHITE)));
+              private Component buildDisplayName(UUID uuid, String playerName, NamedTextColor defaultNameColor) {
+                  Rank stored = getStoredRank(uuid);
+                  boolean baltop = isBaltopLeader(uuid);
+
+                  if (stored == Rank.DEFAULT && !baltop) {
+                      return Component.text(playerName, defaultNameColor);
                   }
+
+                  Component tag = Component.empty();
+                  if (stored != Rank.DEFAULT) {
+                      tag = tag.append(stored.getPrefixComponent()).append(Component.text(" "));
+                  }
+                  if (baltop) {
+                      tag = tag.append(Rank.BALTOP.getPrefixComponent()).append(Component.text(" "));
+                      return tag.append(Component.text(playerName, NamedTextColor.GOLD, TextDecoration.BOLD));
+                  }
+                  return tag.append(Component.text(playerName, NamedTextColor.WHITE));
+              }
+
+              private void applyVisualTag(Player player) {
+                  player.playerListName(buildDisplayName(player.getUniqueId(), player.getName(), NamedTextColor.WHITE));
               }
 
               @EventHandler
@@ -275,19 +320,13 @@ jobs:
 
               @Override
               public @NotNull Component render(@NotNull Player source, @NotNull Component sourceDisplayName, @NotNull Component message, @NotNull Audience viewer) {
-                  Rank rank = getRank(source.getUniqueId());
-                  Component namePart;
-                  if (rank == Rank.DEFAULT) {
-                      namePart = Component.text(source.getName(), NamedTextColor.GRAY);
-                  } else if (rank == Rank.BALTOP) {
-                      namePart = rank.getPrefixComponent().append(Component.text(" " + source.getName(), NamedTextColor.GOLD, TextDecoration.BOLD));
-                  } else {
-                      namePart = rank.getPrefixComponent().append(Component.text(" " + source.getName(), NamedTextColor.WHITE));
-                  }
+                  UUID uuid = source.getUniqueId();
+                  boolean hasRankOrBaltop = (getStoredRank(uuid) != Rank.DEFAULT) || isBaltopLeader(uuid);
+                  Component namePart = buildDisplayName(uuid, source.getName(), NamedTextColor.GRAY);
 
                   return namePart
                           .append(Component.text(": ", NamedTextColor.DARK_GRAY))
-                          .append(message.color(rank == Rank.DEFAULT ? NamedTextColor.GRAY : NamedTextColor.WHITE));
+                          .append(message.color(hasRankOrBaltop ? NamedTextColor.WHITE : NamedTextColor.GRAY));
               }
 
               // ==================== OP-ONLY /RANK COMMAND ====================
@@ -299,8 +338,24 @@ jobs:
                       return true;
                   }
 
+                  if (args.length >= 1 && args[0].equalsIgnoreCase("baltop")) {
+                      refreshBaltopLeader(true);
+                      if (currentBaltopLeader == null) {
+                          sender.sendMessage(Component.text("No #1 Baltop leader detected yet.", NamedTextColor.YELLOW));
+                      } else {
+                          OfflinePlayer leader = Bukkit.getOfflinePlayer(currentBaltopLeader);
+                          String name = leader.getName() != null ? leader.getName() : currentBaltopLeader.toString();
+                          sender.sendMessage(Component.text("Current #1 Baltop holder: ", NamedTextColor.GOLD)
+                                  .append(Component.text(name, NamedTextColor.WHITE, TextDecoration.BOLD))
+                                  .append(Component.text(" (" + getSinMultiplier(currentBaltopLeader) + "x Sins, "
+                                          + getMaxHomes(currentBaltopLeader) + " Homes, "
+                                          + getMaxAuctions(currentBaltopLeader) + " AH slots)", NamedTextColor.GRAY)));
+                      }
+                      return true;
+                  }
+
                   if (args.length < 2) {
-                      sender.sendMessage(Component.text("Usage: /rank <set|remove|check> <player> [owner|media|default]", NamedTextColor.YELLOW));
+                      sender.sendMessage(Component.text("Usage: /rank <set|remove|check|baltop> <player> [owner|media|default]", NamedTextColor.YELLOW));
                       return true;
                   }
 
@@ -311,17 +366,19 @@ jobs:
 
                   switch (sub) {
                       case "check" -> {
-                          Rank r = getRank(uuid);
-                          sender.sendMessage(Component.text(targetName + "'s current rank: ", NamedTextColor.YELLOW)
-                                  .append(r.getPrefixComponent())
-                                  .append(Component.text(" (" + getSinMultiplier(uuid) + "x Sins, " + getMaxHomes(uuid) + " Homes, " + getMaxAuctions(uuid) + " AH slots)", NamedTextColor.GRAY)));
+                          refreshBaltopLeader(false);
+                          Component badge = buildDisplayName(uuid, targetName, NamedTextColor.GRAY);
+                          sender.sendMessage(Component.text("Rank for ", NamedTextColor.YELLOW)
+                                  .append(badge)
+                                  .append(Component.text(" -> " + getSinMultiplier(uuid) + "x Sins, " + getMaxHomes(uuid) + " Homes, " + getMaxAuctions(uuid) + " AH slots", NamedTextColor.GRAY)));
                       }
                       case "remove" -> {
                           playerRanks.remove(uuid);
                           saveRanks();
+                          refreshBaltopLeader(false);
                           if (target.isOnline() && target.getPlayer() != null) {
                               applyVisualTag(target.getPlayer());
-                              target.getPlayer().sendMessage(Component.text("Your rank has been reset.", NamedTextColor.YELLOW));
+                              target.getPlayer().sendMessage(Component.text("Your manual rank has been reset.", NamedTextColor.YELLOW));
                           }
                           sender.sendMessage(Component.text("Removed manual rank from " + targetName + ".", NamedTextColor.GREEN));
                       }
@@ -344,6 +401,7 @@ jobs:
                               playerRanks.put(uuid, chosen);
                           }
                           saveRanks();
+                          refreshBaltopLeader(false);
 
                           Rank effective = getRank(uuid);
                           if (target.isOnline() && target.getPlayer() != null) {
@@ -357,7 +415,7 @@ jobs:
                           sender.sendMessage(Component.text("Set " + targetName + "'s rank to ", NamedTextColor.GREEN)
                                   .append(effective.getPrefixComponent()));
                       }
-                      default -> sender.sendMessage(Component.text("Usage: /rank <set|remove|check> <player> [owner|media|default]", NamedTextColor.YELLOW));
+                      default -> sender.sendMessage(Component.text("Usage: /rank <set|remove|check|baltop> <player> [owner|media|default]", NamedTextColor.YELLOW));
                   }
                   return true;
               }
@@ -367,8 +425,8 @@ jobs:
                   if (!sender.isOp() && !sender.hasPermission("strudsranks.admin")) return List.of();
                   List<String> out = new ArrayList<>();
                   if (args.length == 1) {
-                      out.addAll(List.of("set", "remove", "check"));
-                  } else if (args.length == 2) {
+                      out.addAll(List.of("set", "remove", "check", "baltop"));
+                  } else if (args.length == 2 && !args[0].equalsIgnoreCase("baltop")) {
                       for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
                   } else if (args.length == 3 && args[0].equalsIgnoreCase("set")) {
                       out.addAll(List.of("owner", "media", "default"));
@@ -407,8 +465,8 @@ jobs:
               }
 
               public enum Rank {
-                  DEFAULT(1, 10, 5),
-                  MEDIA(2, 40, 10),
+                  DEFAULT(1, 10, 20),
+                  MEDIA(2, 40, 40),
                   BALTOP(3, 80, 50),
                   OWNER(4, 100, 100);
 
@@ -440,5 +498,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsRanks-1.1.0
-          path: target/StrudsRanks-1.1.0.jar
+          name: StrudsRanks-1.1.3
+          path: target/StrudsRanks-1.1.3.jar
