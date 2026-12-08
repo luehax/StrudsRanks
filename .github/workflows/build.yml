@@ -19,15 +19,15 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRanks
-          version: 1.2.0
+          version: 1.2.1
           main: com.strudsen.ranks.StrudsRanks
           api-version: '1.21'
-          description: Stackable OWNER, ADMIN, MEDIA, SIN, SINNER, SINNING, and automatic #1 BALTOP ranks with above-head nametag prefixes
+          description: Stackable OWNER, ADMIN, MEDIA, SIN, SINNER, SINNING, IMMORAL, and automatic #1 BALTOP ranks with above-head nametag prefixes
           softdepend: [StrudEconomy, DonutEconomy, StrudSMPCore, StrudsHomes]
           commands:
             rank:
               description: Assign or check a player's rank (OP only)
-              usage: /rank <set|remove|check|baltop> [player] [sin|sinner|sinning|owner|admin|media|default]
+              usage: /rank <set|remove|check|baltop> [player] [sin|sinner|sinning|immoral|owner|admin|media|default]
               permission: strudsranks.admin
           permissions:
             strudsranks.admin:
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsRanks</artifactId>
-              <version>1.2.0</version>
+              <version>1.2.1</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -146,7 +146,7 @@ jobs:
                       }
                   }, 40L, 40L);
 
-                  getLogger().info("StrudsRanks v1.2.0 enabled! SIN, SINNER, SINNING, OWNER, ADMIN, MEDIA & #1 BALTOP active.");
+                  getLogger().info("StrudsRanks v1.2.1 enabled! SIN, SINNER, SINNING, IMMORAL, OWNER, ADMIN, MEDIA & #1 BALTOP active.");
               }
 
               @Override
@@ -413,7 +413,7 @@ jobs:
                   }
 
                   if (args.length < 2) {
-                      sender.sendMessage(Component.text("Usage: /rank <set|remove|check|baltop> <player> [sin|sinner|sinning|owner|admin|media|default]", NamedTextColor.YELLOW));
+                      sender.sendMessage(Component.text("Usage: /rank <set|remove|check|baltop> <player> [sin|sinner|sinning|immoral|owner|admin|media|default]", NamedTextColor.YELLOW));
                       return true;
                   }
 
@@ -442,14 +442,14 @@ jobs:
                       }
                       case "set" -> {
                           if (args.length < 3) {
-                              sender.sendMessage(Component.text("Specify a rank: sin, sinner, sinning, owner, admin, media, or default", NamedTextColor.RED));
+                              sender.sendMessage(Component.text("Specify a rank: sin, sinner, sinning, immoral, owner, admin, media, or default", NamedTextColor.RED));
                               return true;
                           }
                           Rank chosen;
                           try {
                               chosen = Rank.valueOf(args[2].toUpperCase(Locale.ROOT));
                           } catch (IllegalArgumentException e) {
-                              sender.sendMessage(Component.text("Invalid rank! Choose: SIN, SINNER, SINNING, OWNER, ADMIN, MEDIA, or DEFAULT", NamedTextColor.RED));
+                              sender.sendMessage(Component.text("Invalid rank! Choose: SIN, SINNER, SINNING, IMMORAL, OWNER, ADMIN, MEDIA, or DEFAULT", NamedTextColor.RED));
                               return true;
                           }
 
@@ -473,7 +473,7 @@ jobs:
                           sender.sendMessage(Component.text("Set " + targetName + "'s rank to ", NamedTextColor.GREEN)
                                   .append(effective.getPrefixComponent()));
                       }
-                      default -> sender.sendMessage(Component.text("Usage: /rank <set|remove|check|baltop> <player> [sin|sinner|sinning|owner|admin|media|default]", NamedTextColor.YELLOW));
+                      default -> sender.sendMessage(Component.text("Usage: /rank <set|remove|check|baltop> <player> [sin|sinner|sinning|immoral|owner|admin|media|default]", NamedTextColor.YELLOW));
                   }
                   return true;
               }
@@ -487,7 +487,7 @@ jobs:
                   } else if (args.length == 2 && !args[0].equalsIgnoreCase("baltop")) {
                       for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
                   } else if (args.length == 3 && args[0].equalsIgnoreCase("set")) {
-                      out.addAll(List.of("sin", "sinner", "sinning", "owner", "admin", "media", "default"));
+                      out.addAll(List.of("sin", "sinner", "sinning", "immoral", "owner", "admin", "media", "default"));
                   }
                   String last = args[args.length - 1].toLowerCase(Locale.ROOT);
                   out.removeIf(s -> !s.toLowerCase(Locale.ROOT).startsWith(last));
@@ -523,8 +523,9 @@ jobs:
               public enum Rank {
                   DEFAULT(1, 10, 20),
                   SIN(2, 20, 30),
-                  SINNER(4, 50, 50),
-                  SINNING(8, 90, 100),
+                  SINNER(3, 50, 50),
+                  SINNING(4, 90, 100),
+                  IMMORAL(8, 150, 200),
                   MEDIA(2, 40, 40),
                   BALTOP(3, 80, 50),
                   ADMIN(4, 100, 100),
@@ -563,6 +564,10 @@ jobs:
                                   .append(Component.text("🐍 ", CRIMSON))
                                   .append(Component.text("SINNING", DARK_PINK, TextDecoration.BOLD))
                                   .append(Component.text("]", NamedTextColor.DARK_GRAY));
+                          case IMMORAL -> Component.text("[", NamedTextColor.DARK_GRAY)
+                                  .append(Component.text("😈 ", CRIMSON))
+                                  .append(Component.text("IMMORAL", CRIMSON, TextDecoration.BOLD))
+                                  .append(Component.text("]", NamedTextColor.DARK_GRAY));
                           default -> Component.text("[MEMBER]", NamedTextColor.GRAY);
                       };
                   }
@@ -576,5 +581,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsRanks-1.2.0
-          path: target/StrudsRanks-1.2.0.jar
+          name: StrudsRanks-1.2.1
+          path: target/StrudsRanks-1.2.1.jar
