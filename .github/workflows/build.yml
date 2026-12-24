@@ -19,10 +19,10 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRanks
-          version: 1.2.1
+          version: 1.3.0
           main: com.strudsen.ranks.StrudsRanks
           api-version: '1.21'
-          description: Stackable OWNER, ADMIN, MEDIA, SIN, SINNER, SINNING, IMMORAL, and automatic #1 BALTOP ranks with above-head nametag prefixes
+          description: Stackable OWNER, ADMIN, MEDIA, SIN, SINNER, SINNING, IMMORAL, #1 BALTOP ranks, above-head nametags, and custom sleek Tab list
           softdepend: [StrudEconomy, DonutEconomy, StrudSMPCore, StrudsHomes]
           commands:
             rank:
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsRanks</artifactId>
-              <version>1.2.1</version>
+              <version>1.3.0</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -80,6 +80,7 @@ jobs:
 
           import io.papermc.paper.chat.ChatRenderer;
           import io.papermc.paper.event.player.AsyncChatEvent;
+          import io.papermc.paper.scoreboard.numbers.NumberFormat;
           import net.kyori.adventure.audience.Audience;
           import net.kyori.adventure.text.Component;
           import net.kyori.adventure.text.format.NamedTextColor;
@@ -98,8 +99,15 @@ jobs:
           import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
           import org.bukkit.event.player.PlayerJoinEvent;
+          import org.bukkit.event.player.PlayerQuitEvent;
+          import org.bukkit.metadata.MetadataValue;
           import org.bukkit.plugin.Plugin;
           import org.bukkit.plugin.java.JavaPlugin;
+          import org.bukkit.scoreboard.Criteria;
+          import org.bukkit.scoreboard.DisplaySlot;
+          import org.bukkit.scoreboard.Objective;
+          import org.bukkit.scoreboard.RenderType;
+          import org.bukkit.scoreboard.Score;
           import org.bukkit.scoreboard.Scoreboard;
           import org.bukkit.scoreboard.Team;
           import org.jetbrains.annotations.NotNull;
@@ -115,6 +123,16 @@ jobs:
               private static final int BALTOP_BONUS_SIN_MULT = 2;
               private static final int BALTOP_BONUS_HOMES = 80;
               private static final int BALTOP_BONUS_AUCTIONS = 50;
+              private static final String TAB_PING_OBJ = "sr_tab_ping";
+
+              private static final TextColor C_DARK_PINK = TextColor.color(0xD63384);
+              private static final TextColor C_PURPLE = TextColor.color(0xA855F7);
+              private static final TextColor C_LABEL = TextColor.color(0x94A3B8);
+              private static final TextColor C_WHITE = TextColor.color(0xF8FAFC);
+              private static final TextColor C_MINT = TextColor.color(0x4ADE80);
+              private static final TextColor C_GOLD = TextColor.color(0xFBBF24);
+              private static final TextColor C_CORAL = TextColor.color(0xFB7185);
+              private static final TextColor C_CYAN = TextColor.color(0x38BDF8);
 
               private File file;
               private YamlConfiguration config;
@@ -134,24 +152,60 @@ jobs:
 
                   Bukkit.getScheduler().runTaskLater(this, () -> {
                       refreshBaltopLeader(false);
-                      for (Player p : Bukkit.getOnlinePlayers()) {
-                          applyVisualTag(p);
-                      }
+                      refreshAllTabAndTags();
                   }, 5L);
 
+                  // Refresh Baltop, rank-sorted nametags, custom sleek Tab header/footer & live right-side ping every 2 seconds
                   Bukkit.getScheduler().runTaskTimer(this, () -> {
                       refreshBaltopLeader(true);
-                      for (Player p : Bukkit.getOnlinePlayers()) {
-                          applyNametagPrefix(p);
-                      }
+                      refreshAllTabAndTags();
                   }, 40L, 40L);
 
-                  getLogger().info("StrudsRanks v1.2.1 enabled! SIN, SINNER, SINNING, IMMORAL, OWNER, ADMIN, MEDIA & #1 BALTOP active.");
+                  getLogger().info("StrudsRanks v1.3.0 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner staff counter active.");
               }
 
               @Override
               public void onDisable() {
                   saveRanks();
+              }
+
+              private boolean isVanished(Player p) {
+                  if (p == null) return false;
+                  for (MetadataValue meta : p.getMetadata("vanished")) {
+                      if (meta.asBoolean()) return true;
+                  }
+                  return false;
+              }
+
+              public boolean isStaff(Player player) {
+                  if (player == null) return false;
+                  if (player.isOp()) return true;
+                  Rank r = getStoredRank(player.getUniqueId());
+                  return r == Rank.ADMIN || r == Rank.OWNER;
+              }
+
+              private Component gradientText(String text, int startRgb, int endRgb, boolean bold) {
+                  if (text == null || text.isEmpty()) return Component.empty();
+                  int r1 = (startRgb >> 16) & 0xFF, g1 = (startRgb >> 8) & 0xFF, b1 = startRgb & 0xFF;
+                  int r2 = (endRgb >> 16) & 0xFF, g2 = (endRgb >> 8) & 0xFF, b2 = endRgb & 0xFF;
+                  int len = text.length();
+                  net.kyori.adventure.text.TextComponent.Builder out = Component.text();
+                  for (int i = 0; i < len; i++) {
+                      double t = (len == 1) ? 0.0 : ((double) i / (len - 1));
+                      int r = (int) Math.round(r1 + (r2 - r1) * t);
+                      int g = (int) Math.round(g1 + (g2 - g1) * t);
+                      int b = (int) Math.round(b1 + (b2 - b1) * t);
+                      Component ch = Component.text(String.valueOf(text.charAt(i)), TextColor.color(r, g, b));
+                      if (bold) ch = ch.decorate(TextDecoration.BOLD);
+                      out.append(ch);
+                  }
+                  return out.build();
+              }
+
+              private TextColor pingColor(int ping) {
+                  if (ping < 70) return C_MINT;
+                  if (ping < 150) return C_GOLD;
+                  return C_CORAL;
               }
 
               private void refreshBaltopLeader(boolean announceChanges) {
@@ -282,6 +336,22 @@ jobs:
                   return total;
               }
 
+              private int getSortPriority(UUID uuid) {
+                  Rank stored = getStoredRank(uuid);
+                  if (stored != Rank.DEFAULT) {
+                      return stored.tabSortWeight;
+                  }
+                  if (isBaltopLeader(uuid)) {
+                      return Rank.BALTOP.tabSortWeight;
+                  }
+                  return Rank.DEFAULT.tabSortWeight;
+              }
+
+              private String buildTeamName(UUID uuid) {
+                  int prio = getSortPriority(uuid);
+                  return String.format(Locale.US, "sr%02d_%s", prio, uuid.toString().replace("-", "").substring(0, 10));
+              }
+
               private Component buildPrefixOnly(UUID uuid) {
                   Rank stored = getStoredRank(uuid);
                   boolean baltop = isBaltopLeader(uuid);
@@ -315,43 +385,72 @@ jobs:
                   return tag.append(Component.text(playerName, NamedTextColor.WHITE));
               }
 
-              private void applyVisualTag(Player player) {
-                  player.playerListName(buildDisplayName(player.getUniqueId(), player.getName(), NamedTextColor.WHITE));
-                  applyNametagPrefix(player);
-              }
-
-              private void applyNametagPrefix(Player target) {
-                  UUID uuid = target.getUniqueId();
-                  Rank stored = getStoredRank(uuid);
-                  boolean baltop = isBaltopLeader(uuid);
-                  Component prefix = buildPrefixOnly(uuid);
-                  NamedTextColor nameColor = baltop ? NamedTextColor.GOLD : NamedTextColor.WHITE;
-
-                  String teamName = "sr_" + uuid.toString().replace("-", "").substring(0, 12);
-
+              private Set<Scoreboard> collectActiveScoreboards() {
                   Set<Scoreboard> boards = new HashSet<>();
                   if (Bukkit.getScoreboardManager() != null) {
                       boards.add(Bukkit.getScoreboardManager().getMainScoreboard());
                   }
                   for (Player viewer : Bukkit.getOnlinePlayers()) {
-                      boards.add(viewer.getScoreboard());
+                      if (viewer.getScoreboard() != null) {
+                          boards.add(viewer.getScoreboard());
+                      }
                   }
+                  return boards;
+              }
+
+              private void refreshAllTabAndTags() {
+                  Set<Scoreboard> boards = collectActiveScoreboards();
+                  Collection<? extends Player> onlinePlayers = Bukkit.getOnlinePlayers();
+
+                  // Pre-register PLAYER_LIST ping objective on every active scoreboard (never touches SIDEBAR)
+                  for (Scoreboard sb : boards) {
+                      Objective pingObj = sb.getObjective(TAB_PING_OBJ);
+                      if (pingObj == null) {
+                          pingObj = sb.registerNewObjective(TAB_PING_OBJ, Criteria.DUMMY, Component.text("Ping", C_LABEL), RenderType.INTEGER);
+                      }
+                      if (pingObj.getDisplaySlot() != DisplaySlot.PLAYER_LIST) {
+                          pingObj.setDisplaySlot(DisplaySlot.PLAYER_LIST);
+                      }
+                  }
+
+                  // Apply rank-sorted teams, tab names & live right-side ping scores
+                  for (Player target : onlinePlayers) {
+                      applyVisualTagToBoards(target, boards);
+                  }
+
+                  // Update sleek Tab header & footer for each viewer
+                  for (Player viewer : onlinePlayers) {
+                      updateTabHeaderFooter(viewer, onlinePlayers);
+                  }
+              }
+
+              private void applyVisualTag(Player player) {
+                  Set<Scoreboard> boards = collectActiveScoreboards();
+                  applyVisualTagToBoards(player, boards);
+              }
+
+              private void applyVisualTagToBoards(Player target, Set<Scoreboard> boards) {
+                  UUID uuid = target.getUniqueId();
+                  boolean baltop = isBaltopLeader(uuid);
+                  Component prefix = buildPrefixOnly(uuid);
+                  NamedTextColor nameColor = baltop ? NamedTextColor.GOLD : NamedTextColor.WHITE;
+                  String teamName = buildTeamName(uuid);
+                  int ping = Math.max(0, target.getPing());
+                  TextColor pCol = pingColor(ping);
+
+                  // Set Tab display name
+                  target.playerListName(buildDisplayName(uuid, target.getName(), NamedTextColor.WHITE));
 
                   for (Scoreboard sb : boards) {
                       Team existing = sb.getEntryTeam(target.getName());
                       if (existing != null && !existing.getName().equals(teamName)) {
                           existing.removeEntry(target.getName());
+                          if (existing.getName().startsWith("sr") && existing.getEntries().isEmpty()) {
+                              try { existing.unregister(); } catch (Throwable ignored) {}
+                          }
                       }
 
                       Team team = sb.getTeam(teamName);
-                      if (stored == Rank.DEFAULT && !baltop) {
-                          if (team != null) {
-                              team.removeEntry(target.getName());
-                              team.unregister();
-                          }
-                          continue;
-                      }
-
                       if (team == null) {
                           team = sb.registerNewTeam(teamName);
                       }
@@ -360,17 +459,92 @@ jobs:
                       if (!team.hasEntry(target.getName())) {
                           team.addEntry(target.getName());
                       }
+
+                      // Update right-side Ping display next to the signal bars
+                      Objective pingObj = sb.getObjective(TAB_PING_OBJ);
+                      if (pingObj == null) {
+                          pingObj = sb.registerNewObjective(TAB_PING_OBJ, Criteria.DUMMY, Component.text("Ping", C_LABEL), RenderType.INTEGER);
+                          pingObj.setDisplaySlot(DisplaySlot.PLAYER_LIST);
+                      }
+                      Score sc = pingObj.getScore(target.getName());
+                      sc.setScore(ping);
+                      sc.numberFormat(NumberFormat.fixed(
+                              Component.text("Ping: ", C_LABEL)
+                                      .append(Component.text(ping + "ms", pCol))
+                      ));
                   }
+              }
+
+              private void cleanupLeavingPlayerTeams(String playerName) {
+                  for (Scoreboard sb : collectActiveScoreboards()) {
+                      Team existing = sb.getEntryTeam(playerName);
+                      if (existing != null && existing.getName().startsWith("sr")) {
+                          existing.removeEntry(playerName);
+                          if (existing.getEntries().isEmpty()) {
+                              try { existing.unregister(); } catch (Throwable ignored) {}
+                          }
+                      }
+                      sb.resetScores(playerName);
+                  }
+              }
+
+              private void updateTabHeaderFooter(Player viewer, Collection<? extends Player> onlinePlayers) {
+                  boolean viewerCanSeeVanished = isStaff(viewer);
+                  int onlineCount = 0;
+                  int staffCount = 0;
+
+                  for (Player p : onlinePlayers) {
+                      if (!p.isOnline()) continue;
+                      boolean vanished = isVanished(p);
+                      if (vanished && !viewerCanSeeVanished && !p.equals(viewer)) continue;
+                      onlineCount++;
+                      if (isStaff(p)) {
+                          staffCount++;
+                      }
+                  }
+
+                  int viewerPing = Math.max(0, viewer.getPing());
+                  Component topDivider = gradientText("━━━━━━━━━━━━━━━━━━━━━━", 0xD63384, 0xA855F7, false);
+                  Component bottomDivider = gradientText("━━━━━━━━━━━━━━━━━━━━━━", 0xA855F7, 0xD63384, false);
+
+                  Component header = Component.empty()
+                          .append(topDivider)
+                          .append(Component.newline())
+                          .append(Component.text("✦ ", C_DARK_PINK, TextDecoration.BOLD))
+                          .append(gradientText("StrudSMP", 0xFF4FA3, 0x9333EA, true))
+                          .append(Component.text(" ✦", C_PURPLE, TextDecoration.BOLD))
+                          .append(Component.newline())
+                          .append(Component.text("Online Players: ", C_LABEL))
+                          .append(Component.text(String.valueOf(onlineCount), C_WHITE, TextDecoration.BOLD))
+                          .append(Component.text("  ▎  ", C_PURPLE))
+                          .append(Component.text("Online Staff: ", C_MINT))
+                          .append(Component.text(String.valueOf(staffCount), staffCount > 0 ? C_GOLD : C_LABEL, TextDecoration.BOLD))
+                          .append(Component.newline());
+
+                  Component footer = Component.newline()
+                          .append(Component.text("Ping: ", C_LABEL))
+                          .append(Component.text(viewerPing + "ms", pingColor(viewerPing), TextDecoration.BOLD))
+                          .append(Component.text("  ▎  ", C_PURPLE))
+                          .append(gradientText("play.strudsmp.net", 0xD63384, 0xA855F7, false))
+                          .append(Component.newline())
+                          .append(bottomDivider);
+
+                  viewer.sendPlayerListHeaderAndFooter(header, footer);
               }
 
               @EventHandler
               public void onJoin(PlayerJoinEvent event) {
                   refreshBaltopLeader(false);
+                  Bukkit.getScheduler().runTaskLater(this, this::refreshAllTabAndTags, 5L);
+              }
+
+              @EventHandler
+              public void onQuit(PlayerQuitEvent event) {
+                  String leavingName = event.getPlayer().getName();
                   Bukkit.getScheduler().runTaskLater(this, () -> {
-                      for (Player p : Bukkit.getOnlinePlayers()) {
-                          applyVisualTag(p);
-                      }
-                  }, 5L);
+                      cleanupLeavingPlayerTeams(leavingName);
+                      refreshAllTabAndTags();
+                  }, 1L);
               }
 
               @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -434,8 +608,8 @@ jobs:
                           playerRanks.remove(uuid);
                           saveRanks();
                           refreshBaltopLeader(false);
+                          refreshAllTabAndTags();
                           if (target.isOnline() && target.getPlayer() != null) {
-                              applyVisualTag(target.getPlayer());
                               target.getPlayer().sendMessage(Component.text("Your manual rank has been reset.", NamedTextColor.YELLOW));
                           }
                           sender.sendMessage(Component.text("Removed manual rank from " + targetName + ".", NamedTextColor.GREEN));
@@ -460,11 +634,11 @@ jobs:
                           }
                           saveRanks();
                           refreshBaltopLeader(false);
+                          refreshAllTabAndTags();
 
                           Rank effective = getRank(uuid);
                           if (target.isOnline() && target.getPlayer() != null) {
                               Player online = target.getPlayer();
-                              applyVisualTag(online);
                               online.playSound(online.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 0.9f, 1.2f);
                               online.sendMessage(Component.text("✦ You have been granted the ", NamedTextColor.GOLD)
                                       .append(effective.getPrefixComponent())
@@ -521,28 +695,30 @@ jobs:
               }
 
               public enum Rank {
-                  DEFAULT(1, 10, 20),
-                  SIN(2, 20, 30),
-                  SINNER(3, 50, 50),
-                  SINNING(4, 90, 100),
-                  IMMORAL(8, 150, 200),
-                  MEDIA(2, 40, 40),
-                  BALTOP(3, 80, 50),
-                  ADMIN(4, 100, 100),
-                  OWNER(4, 100, 100);
+                  OWNER(4, 100, 100, 0),
+                  ADMIN(4, 100, 100, 1),
+                  MEDIA(2, 40, 40, 2),
+                  IMMORAL(8, 150, 200, 3),
+                  SINNING(4, 90, 100, 4),
+                  SINNER(3, 50, 50, 5),
+                  SIN(2, 20, 30, 6),
+                  BALTOP(3, 80, 50, 7),
+                  DEFAULT(1, 10, 20, 8);
 
                   public final int sinMultiplier;
                   public final int maxHomes;
                   public final int maxAuctions;
+                  public final int tabSortWeight;
 
                   private static final TextColor CRIMSON = TextColor.color(0xD61F45);
                   private static final TextColor DARK_PINK = TextColor.color(0xE03A8C);
                   private static final TextColor ROYAL_PURPLE = TextColor.color(0x8A2BE2);
 
-                  Rank(int sinMultiplier, int maxHomes, int maxAuctions) {
+                  Rank(int sinMultiplier, int maxHomes, int maxAuctions, int tabSortWeight) {
                       this.sinMultiplier = sinMultiplier;
                       this.maxHomes = maxHomes;
                       this.maxAuctions = maxAuctions;
+                      this.tabSortWeight = tabSortWeight;
                   }
 
                   public Component getPrefixComponent() {
@@ -581,5 +757,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsRanks-1.2.1
-          path: target/StrudsRanks-1.2.1.jar
+          name: StrudsRanks-1.3.0
+          path: target/StrudsRanks-1.3.0.jar
