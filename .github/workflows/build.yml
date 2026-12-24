@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRanks
-          version: 1.3.1
+          version: 1.3.2
           main: com.strudsen.ranks.StrudsRanks
           api-version: '1.21'
           description: Stackable OWNER, ADMIN, MEDIA, SIN, SINNER, SINNING, IMMORAL, #1 BALTOP ranks, above-head nametags, and custom sleek Tab list
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsRanks</artifactId>
-              <version>1.3.1</version>
+              <version>1.3.2</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -99,10 +99,12 @@ jobs:
           import org.bukkit.event.EventHandler;
           import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
+          import org.bukkit.event.player.PlayerChangedWorldEvent;
           import org.bukkit.event.player.PlayerCommandPreprocessEvent;
           import org.bukkit.event.player.PlayerGameModeChangeEvent;
           import org.bukkit.event.player.PlayerJoinEvent;
           import org.bukkit.event.player.PlayerQuitEvent;
+          import org.bukkit.event.player.PlayerRespawnEvent;
           import org.bukkit.metadata.MetadataValue;
           import org.bukkit.plugin.Plugin;
           import org.bukkit.plugin.java.JavaPlugin;
@@ -140,6 +142,7 @@ jobs:
               private File file;
               private YamlConfiguration config;
               private final Map<UUID, Rank> playerRanks = new HashMap<>();
+              private final Set<UUID> spectatorUnlisted = new HashSet<>();
               private UUID currentBaltopLeader = null;
 
               @Override
@@ -164,11 +167,22 @@ jobs:
                       refreshAllTabAndTags();
                   }, 40L, 40L);
 
-                  getLogger().info("StrudsRanks v1.3.1 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner staff counter active.");
+                  getLogger().info("StrudsRanks v1.3.2 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner staff counter active.");
               }
 
               @Override
               public void onDisable() {
+                  for (UUID uid : new HashSet<>(spectatorUnlisted)) {
+                      Player target = Bukkit.getPlayer(uid);
+                      if (target != null && target.isOnline() && !isVanished(target)) {
+                          for (Player viewer : Bukkit.getOnlinePlayers()) {
+                              if (viewer.isOnline() && viewer.canSee(target)) {
+                                  try { viewer.listPlayer(target); } catch (Throwable ignored) {}
+                              }
+                          }
+                      }
+                  }
+                  spectatorUnlisted.clear();
                   saveRanks();
               }
 
@@ -504,9 +518,47 @@ jobs:
                       applyVisualTagToBoards(target, boards);
                   }
 
+                  // Hide staff/OPs in Spectator (/gmsp) from the Tab player list completely, and restore when they leave Spectator
+                  syncSpectatorTabVisibility(onlinePlayers);
+
                   // Update sleek Tab header & footer for each viewer
                   for (Player viewer : onlinePlayers) {
                       updateTabHeaderFooter(viewer, onlinePlayers);
+                  }
+              }
+
+              private void syncSpectatorTabVisibility(Collection<? extends Player> onlinePlayers) {
+                  for (Player target : onlinePlayers) {
+                      if (!target.isOnline()) continue;
+                      UUID tid = target.getUniqueId();
+                      boolean vanished = isVanished(target);
+                      boolean hideInTab = isStaff(target) && target.getGameMode() == GameMode.SPECTATOR;
+
+                      if (hideInTab) {
+                          spectatorUnlisted.add(tid);
+                          // Only touch non-vanished players via Paper's unlistPlayer so SuperVanish / vanish plugins keep full control
+                          if (!vanished) {
+                              for (Player viewer : onlinePlayers) {
+                                  if (!viewer.isOnline() || !viewer.canSee(target)) continue;
+                                  try {
+                                      if (viewer.isListed(target)) {
+                                          viewer.unlistPlayer(target);
+                                      }
+                                  } catch (Throwable ignored) {}
+                              }
+                          }
+                      } else if (spectatorUnlisted.remove(tid)) {
+                          if (!vanished) {
+                              for (Player viewer : onlinePlayers) {
+                                  if (!viewer.isOnline() || !viewer.canSee(target)) continue;
+                                  try {
+                                      if (!viewer.isListed(target)) {
+                                          viewer.listPlayer(target);
+                                      }
+                                  } catch (Throwable ignored) {}
+                              }
+                          }
+                      }
                   }
               }
 
@@ -627,12 +679,15 @@ jobs:
               @EventHandler
               public void onJoin(PlayerJoinEvent event) {
                   refreshBaltopLeader(false);
+                  Bukkit.getScheduler().runTask(this, this::refreshAllTabAndTags);
                   Bukkit.getScheduler().runTaskLater(this, this::refreshAllTabAndTags, 5L);
               }
 
               @EventHandler
               public void onQuit(PlayerQuitEvent event) {
+                  UUID leavingId = event.getPlayer().getUniqueId();
                   String leavingName = event.getPlayer().getName();
+                  spectatorUnlisted.remove(leavingId);
                   Bukkit.getScheduler().runTaskLater(this, () -> {
                       cleanupLeavingPlayerTeams(leavingName);
                       refreshAllTabAndTags();
@@ -641,19 +696,44 @@ jobs:
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
               public void onGameModeChange(PlayerGameModeChangeEvent event) {
+                  Player target = event.getPlayer();
+                  if (event.getNewGameMode() == GameMode.SPECTATOR && isStaff(target)) {
+                      spectatorUnlisted.add(target.getUniqueId());
+                      if (!isVanished(target)) {
+                          for (Player viewer : Bukkit.getOnlinePlayers()) {
+                              if (viewer.isOnline() && viewer.canSee(target)) {
+                                  try { viewer.unlistPlayer(target); } catch (Throwable ignored) {}
+                              }
+                          }
+                      }
+                  }
+                  // Re-sync 1 tick and 3 ticks later so Paper's gamemode packet never re-lists a Spectator staff member
                   Bukkit.getScheduler().runTask(this, this::refreshAllTabAndTags);
+                  Bukkit.getScheduler().runTaskLater(this, this::refreshAllTabAndTags, 3L);
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onWorldChange(PlayerChangedWorldEvent event) {
+                  Bukkit.getScheduler().runTask(this, this::refreshAllTabAndTags);
+                  Bukkit.getScheduler().runTaskLater(this, this::refreshAllTabAndTags, 3L);
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR)
+              public void onRespawn(PlayerRespawnEvent event) {
+                  Bukkit.getScheduler().runTaskLater(this, this::refreshAllTabAndTags, 2L);
               }
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
               public void onVanishOrGmCommand(PlayerCommandPreprocessEvent event) {
                   String raw = event.getMessage().trim();
                   if (!raw.startsWith("/")) return;
-                  String cmd = raw.substring(1).split("\s+")[0].toLowerCase(Locale.ROOT);
+                  String cmd = raw.substring(1).split("\\s+")[0].toLowerCase(Locale.ROOT);
                   int colon = cmd.indexOf(':');
                   if (colon >= 0) cmd = cmd.substring(colon + 1);
                   if (cmd.equals("sv") || cmd.equals("supervanish") || cmd.equals("vanish") || cmd.equals("v")
                           || cmd.equals("gmsp") || cmd.equals("gms") || cmd.equals("gmc") || cmd.equals("gamemode")) {
                       Bukkit.getScheduler().runTaskLater(this, this::refreshAllTabAndTags, 2L);
+                      Bukkit.getScheduler().runTaskLater(this, this::refreshAllTabAndTags, 5L);
                   }
               }
 
@@ -867,5 +947,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsRanks-1.3.1
-          path: target/StrudsRanks-1.3.1.jar
+          name: StrudsRanks-1.3.2
+          path: target/StrudsRanks-1.3.2.jar
