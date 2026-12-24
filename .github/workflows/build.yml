@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRanks
-          version: 1.3.0
+          version: 1.3.1
           main: com.strudsen.ranks.StrudsRanks
           api-version: '1.21'
           description: Stackable OWNER, ADMIN, MEDIA, SIN, SINNER, SINNING, IMMORAL, #1 BALTOP ranks, above-head nametags, and custom sleek Tab list
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsRanks</artifactId>
-              <version>1.3.0</version>
+              <version>1.3.1</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -87,6 +87,7 @@ jobs:
           import net.kyori.adventure.text.format.TextColor;
           import net.kyori.adventure.text.format.TextDecoration;
           import org.bukkit.Bukkit;
+          import org.bukkit.GameMode;
           import org.bukkit.OfflinePlayer;
           import org.bukkit.Sound;
           import org.bukkit.command.Command;
@@ -98,6 +99,8 @@ jobs:
           import org.bukkit.event.EventHandler;
           import org.bukkit.event.EventPriority;
           import org.bukkit.event.Listener;
+          import org.bukkit.event.player.PlayerCommandPreprocessEvent;
+          import org.bukkit.event.player.PlayerGameModeChangeEvent;
           import org.bukkit.event.player.PlayerJoinEvent;
           import org.bukkit.event.player.PlayerQuitEvent;
           import org.bukkit.metadata.MetadataValue;
@@ -161,7 +164,7 @@ jobs:
                       refreshAllTabAndTags();
                   }, 40L, 40L);
 
-                  getLogger().info("StrudsRanks v1.3.0 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner staff counter active.");
+                  getLogger().info("StrudsRanks v1.3.1 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner staff counter active.");
               }
 
               @Override
@@ -171,10 +174,93 @@ jobs:
 
               private boolean isVanished(Player p) {
                   if (p == null) return false;
-                  for (MetadataValue meta : p.getMetadata("vanished")) {
-                      if (meta.asBoolean()) return true;
+
+                  // 1. Standard Bukkit metadata used by SuperVanish, PremiumVanish, EssentialsX, CMI, VanishNoPacket, etc.
+                  for (String metaKey : List.of("vanished", "Vanished", "supervanish", "superVanished", "isVanished")) {
+                      for (MetadataValue meta : p.getMetadata(metaKey)) {
+                          if (meta.asBoolean()) return true;
+                      }
                   }
+
+                  // 2. SuperVanish / PremiumVanish official API (safe reflection)
+                  try {
+                      Class<?> api = Class.forName("de.myzelyam.api.vanish.VanishAPI");
+                      Method isInv = api.getMethod("isInvisible", Player.class);
+                      Object res = isInv.invoke(null, p);
+                      if (Boolean.TRUE.equals(res)) return true;
+                  } catch (Throwable ignored) {}
+
+                  // 3. EssentialsX / Essentials /vanish API (safe reflection)
+                  Plugin ess = Bukkit.getPluginManager().getPlugin("Essentials");
+                  if (ess != null && ess.isEnabled()) {
+                      try {
+                          Object user = ess.getClass().getMethod("getUser", Player.class).invoke(ess, p);
+                          if (user != null) {
+                              for (String mName : List.of("isVanished", "isHidden")) {
+                                  try {
+                                      Object res = user.getClass().getMethod(mName).invoke(user);
+                                      if (Boolean.TRUE.equals(res)) return true;
+                                  } catch (Throwable ignored) {}
+                              }
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+
+                  // 4. Generic reflection for any loaded plugin with "vanish" in its name (custom /sv or /vanish plugins)
+                  for (Plugin pl : Bukkit.getPluginManager().getPlugins()) {
+                      if (!pl.isEnabled()) continue;
+                      String plName = pl.getName().toLowerCase(Locale.ROOT);
+                      if (!plName.contains("vanish")) continue;
+                      if (checkVanishPlugin(pl, p)) return true;
+                  }
+
+                  // 5. Fallback: if another online player cannot see p via Bukkit's Player#canSee (Paper hidePlayer)
+                  for (Player other : Bukkit.getOnlinePlayers()) {
+                      if (!other.isOnline() || other.equals(p)) continue;
+                      if (!other.canSee(p)) return true;
+                  }
+
                   return false;
+              }
+
+              private boolean checkVanishPlugin(Plugin pl, Player p) {
+                  Class<?> cls = pl.getClass();
+                  UUID uid = p.getUniqueId();
+                  for (String mName : List.of("isVanished", "isSuperVanished", "isInvisible", "isHidden", "inSuperVanish", "isInVanish")) {
+                      try {
+                          Method m = cls.getMethod(mName, Player.class);
+                          if (Boolean.TRUE.equals(m.invoke(pl, p))) return true;
+                      } catch (Throwable ignored) {}
+                      try {
+                          Method m = cls.getMethod(mName, UUID.class);
+                          if (Boolean.TRUE.equals(m.invoke(pl, uid))) return true;
+                      } catch (Throwable ignored) {}
+                  }
+                  try {
+                      for (Field f : cls.getDeclaredFields()) {
+                          String fn = f.getName().toLowerCase(Locale.ROOT);
+                          if (!fn.contains("vanish") && !fn.contains("hidden") && !fn.contains("invisible") && !fn.contains("sv")) continue;
+                          f.setAccessible(true);
+                          Object val = f.get(pl);
+                          if (val instanceof Collection<?> col && (col.contains(uid) || col.contains(p) || col.contains(p.getName()))) {
+                              return true;
+                          }
+                          if (val instanceof Map<?, ?> map && (map.containsKey(uid) || map.containsKey(p) || map.containsKey(p.getName()))) {
+                              Object mv = map.get(uid);
+                              if (mv == null) mv = map.get(p);
+                              if (mv == null) mv = map.get(p.getName());
+                              if (!(mv instanceof Boolean b) || b) return true;
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  return false;
+              }
+
+              private boolean isStaffHidden(Player p, Player viewer) {
+                  if (p == null) return true;
+                  if (p.getGameMode() == GameMode.SPECTATOR) return true;
+                  if (!p.equals(viewer) && !viewer.canSee(p)) return true;
+                  return isVanished(p);
               }
 
               public boolean isStaff(Player player) {
@@ -489,14 +575,20 @@ jobs:
               }
 
               private void updateTabHeaderFooter(Player viewer, Collection<? extends Player> onlinePlayers) {
-                  boolean viewerCanSeeVanished = isStaff(viewer);
                   int onlineCount = 0;
                   int staffCount = 0;
 
                   for (Player p : onlinePlayers) {
                       if (!p.isOnline()) continue;
-                      boolean vanished = isVanished(p);
-                      if (vanished && !viewerCanSeeVanished && !p.equals(viewer)) continue;
+                      boolean vanished = isVanished(p) || (!p.equals(viewer) && !viewer.canSee(p));
+                      boolean spectator = (p.getGameMode() == GameMode.SPECTATOR);
+
+                      // Vanished players (/sv, /vanish, SuperVanish, EssentialsX, etc.) never count in Online Players or Online Staff
+                      if (vanished) continue;
+
+                      // Staff in Spectator (/gmsp) are also hidden from Online Players & Online Staff so staff spectating never leaks
+                      if (spectator && isStaff(p)) continue;
+
                       onlineCount++;
                       if (isStaff(p)) {
                           staffCount++;
@@ -545,6 +637,24 @@ jobs:
                       cleanupLeavingPlayerTeams(leavingName);
                       refreshAllTabAndTags();
                   }, 1L);
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onGameModeChange(PlayerGameModeChangeEvent event) {
+                  Bukkit.getScheduler().runTask(this, this::refreshAllTabAndTags);
+              }
+
+              @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+              public void onVanishOrGmCommand(PlayerCommandPreprocessEvent event) {
+                  String raw = event.getMessage().trim();
+                  if (!raw.startsWith("/")) return;
+                  String cmd = raw.substring(1).split("\s+")[0].toLowerCase(Locale.ROOT);
+                  int colon = cmd.indexOf(':');
+                  if (colon >= 0) cmd = cmd.substring(colon + 1);
+                  if (cmd.equals("sv") || cmd.equals("supervanish") || cmd.equals("vanish") || cmd.equals("v")
+                          || cmd.equals("gmsp") || cmd.equals("gms") || cmd.equals("gmc") || cmd.equals("gamemode")) {
+                      Bukkit.getScheduler().runTaskLater(this, this::refreshAllTabAndTags, 2L);
+                  }
               }
 
               @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -757,5 +867,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsRanks-1.3.0
-          path: target/StrudsRanks-1.3.0.jar
+          name: StrudsRanks-1.3.1
+          path: target/StrudsRanks-1.3.1.jar
