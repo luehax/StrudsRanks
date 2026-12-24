@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRanks
-          version: 1.3.2
+          version: 1.3.3
           main: com.strudsen.ranks.StrudsRanks
           api-version: '1.21'
           description: Stackable OWNER, ADMIN, MEDIA, SIN, SINNER, SINNING, IMMORAL, #1 BALTOP ranks, above-head nametags, and custom sleek Tab list
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsRanks</artifactId>
-              <version>1.3.2</version>
+              <version>1.3.3</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -129,6 +129,7 @@ jobs:
               private static final int BALTOP_BONUS_HOMES = 80;
               private static final int BALTOP_BONUS_AUCTIONS = 50;
               private static final String TAB_PING_OBJ = "sr_tab_ping";
+              private static final String BELOW_BAL_OBJ = "sr_below_bal";
 
               private static final TextColor C_DARK_PINK = TextColor.color(0xD63384);
               private static final TextColor C_PURPLE = TextColor.color(0xA855F7);
@@ -167,7 +168,7 @@ jobs:
                       refreshAllTabAndTags();
                   }, 40L, 40L);
 
-                  getLogger().info("StrudsRanks v1.3.2 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner staff counter active.");
+                  getLogger().info("StrudsRanks v1.3.3 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner staff counter active.");
               }
 
               @Override
@@ -389,6 +390,48 @@ jobs:
                   return richest;
               }
 
+              private long getPlayerBalance(UUID uuid) {
+                  Plugin eco = Bukkit.getPluginManager().getPlugin("StrudEconomy");
+                  if (eco == null) eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
+                  if (eco == null || !eco.isEnabled()) return 0L;
+
+                  try {
+                      Method m = eco.getClass().getMethod("getBalance", UUID.class);
+                      Object res = m.invoke(eco, uuid);
+                      if (res instanceof Number n) return Math.max(0L, n.longValue());
+                  } catch (Throwable ignored) {}
+
+                  try {
+                      Field f = eco.getClass().getDeclaredField("balances");
+                      f.setAccessible(true);
+                      Object mapObj = f.get(eco);
+                      if (mapObj instanceof Map<?, ?> rawMap) {
+                          Object val = rawMap.get(uuid);
+                          if (val instanceof Number n) return Math.max(0L, n.longValue());
+                      }
+                  } catch (Throwable ignored) {}
+
+                  File balFile = new File(eco.getDataFolder(), "balances.yml");
+                  if (balFile.exists()) {
+                      YamlConfiguration yml = YamlConfiguration.loadConfiguration(balFile);
+                      return Math.max(0L, yml.getLong(uuid.toString(), 0L));
+                  }
+                  return 0L;
+              }
+
+              private String formatMoney(long amount) {
+                  if (amount >= 1_000_000_000_000L) return "$" + trim(amount / 1_000_000_000_000.0) + "T";
+                  if (amount >= 1_000_000_000L) return "$" + trim(amount / 1_000_000_000.0) + "B";
+                  if (amount >= 1_000_000L) return "$" + trim(amount / 1_000_000.0) + "M";
+                  if (amount >= 1_000L) return "$" + trim(amount / 1_000.0) + "K";
+                  return "$" + Math.max(0L, amount);
+              }
+
+              private String trim(double d) {
+                  String s = String.format(Locale.US, "%.2f", d);
+                  return s.replaceAll("0+$", "").replaceAll("\\.$", "");
+              }
+
               private Rank getStoredRank(UUID uuid) {
                   return playerRanks.getOrDefault(uuid, Rank.DEFAULT);
               }
@@ -502,7 +545,7 @@ jobs:
                   Set<Scoreboard> boards = collectActiveScoreboards();
                   Collection<? extends Player> onlinePlayers = Bukkit.getOnlinePlayers();
 
-                  // Pre-register PLAYER_LIST ping objective on every active scoreboard (never touches SIDEBAR)
+                  // Pre-register PLAYER_LIST ping & BELOW_NAME balance objectives on every active scoreboard (never touches SIDEBAR)
                   for (Scoreboard sb : boards) {
                       Objective pingObj = sb.getObjective(TAB_PING_OBJ);
                       if (pingObj == null) {
@@ -510,6 +553,15 @@ jobs:
                       }
                       if (pingObj.getDisplaySlot() != DisplaySlot.PLAYER_LIST) {
                           pingObj.setDisplaySlot(DisplaySlot.PLAYER_LIST);
+                      }
+
+                      Objective balObj = sb.getObjective(BELOW_BAL_OBJ);
+                      if (balObj == null) {
+                          balObj = sb.registerNewObjective(BELOW_BAL_OBJ, Criteria.DUMMY, Component.empty(), RenderType.INTEGER);
+                          balObj.numberFormat(NumberFormat.blank());
+                      }
+                      if (balObj.getDisplaySlot() != DisplaySlot.BELOW_NAME) {
+                          balObj.setDisplaySlot(DisplaySlot.BELOW_NAME);
                       }
                   }
 
@@ -575,6 +627,8 @@ jobs:
                   String teamName = buildTeamName(uuid);
                   int ping = Math.max(0, target.getPing());
                   TextColor pCol = pingColor(ping);
+                  long balance = getPlayerBalance(uuid);
+                  String formattedBal = formatMoney(balance);
 
                   // Set Tab display name
                   target.playerListName(buildDisplayName(uuid, target.getName(), NamedTextColor.WHITE));
@@ -609,6 +663,19 @@ jobs:
                       sc.numberFormat(NumberFormat.fixed(
                               Component.text("Ping: ", C_LABEL)
                                       .append(Component.text(ping + "ms", pCol))
+                      ));
+
+                      // Update above-head (BELOW_NAME) live balance display under the player's nametag
+                      Objective balObj = sb.getObjective(BELOW_BAL_OBJ);
+                      if (balObj == null) {
+                          balObj = sb.registerNewObjective(BELOW_BAL_OBJ, Criteria.DUMMY, Component.empty(), RenderType.INTEGER);
+                          balObj.numberFormat(NumberFormat.blank());
+                          balObj.setDisplaySlot(DisplaySlot.BELOW_NAME);
+                      }
+                      Score balSc = balObj.getScore(target.getName());
+                      balSc.setScore((int) Math.min(Integer.MAX_VALUE, balance));
+                      balSc.numberFormat(NumberFormat.fixed(
+                              Component.text(formattedBal, C_MINT)
                       ));
                   }
               }
@@ -947,5 +1014,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsRanks-1.3.2
-          path: target/StrudsRanks-1.3.2.jar
+          name: StrudsRanks-1.3.3
+          path: target/StrudsRanks-1.3.3.jar
