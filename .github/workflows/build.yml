@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRanks
-          version: 1.3.3
+          version: 1.3.4
           main: com.strudsen.ranks.StrudsRanks
           api-version: '1.21'
           description: Stackable OWNER, ADMIN, MEDIA, SIN, SINNER, SINNING, IMMORAL, #1 BALTOP ranks, above-head nametags, and custom sleek Tab list
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsRanks</artifactId>
-              <version>1.3.3</version>
+              <version>1.3.4</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -168,7 +168,7 @@ jobs:
                       refreshAllTabAndTags();
                   }, 40L, 40L);
 
-                  getLogger().info("StrudsRanks v1.3.3 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner staff counter active.");
+                  getLogger().info("StrudsRanks v1.3.4 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner staff counter active.");
               }
 
               @Override
@@ -371,23 +371,36 @@ jobs:
                       }
                   } catch (Exception ignored) {}
 
-                  File balFile = new File(eco.getDataFolder(), "balances.yml");
-                  if (!balFile.exists()) return null;
-                  YamlConfiguration yml = YamlConfiguration.loadConfiguration(balFile);
+                  return cachedRichestFromDisk;
+              }
 
-                  UUID richest = null;
-                  long highestBal = 0L;
-                  for (String key : yml.getKeys(false)) {
-                      try {
-                          UUID id = UUID.fromString(key);
-                          long bal = yml.getLong(key, 0L);
-                          if (bal > highestBal) {
-                              highestBal = bal;
-                              richest = id;
-                          }
-                      } catch (Exception ignored) {}
-                  }
-                  return richest;
+              private volatile UUID cachedRichestFromDisk = null;
+              private final java.util.concurrent.ConcurrentHashMap<UUID, Long> diskBalCache = new java.util.concurrent.ConcurrentHashMap<>();
+              private volatile long lastDiskBalRefreshMs = 0L;
+
+              private void scheduleDiskBalanceRefreshIfNeeded(Plugin eco) {
+                  long now = System.currentTimeMillis();
+                  if (now - lastDiskBalRefreshMs < 10_000L) return;
+                  lastDiskBalRefreshMs = now;
+                  File balFile = new File(eco.getDataFolder(), "balances.yml");
+                  Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                      if (!balFile.exists()) return;
+                      YamlConfiguration yml = YamlConfiguration.loadConfiguration(balFile);
+                      UUID richest = null;
+                      long highestBal = 0L;
+                      for (String key : yml.getKeys(false)) {
+                          try {
+                              UUID id = UUID.fromString(key);
+                              long bal = Math.max(0L, yml.getLong(key, 0L));
+                              diskBalCache.put(id, bal);
+                              if (bal > highestBal) {
+                                  highestBal = bal;
+                                  richest = id;
+                              }
+                          } catch (Exception ignored) {}
+                      }
+                      if (richest != null) cachedRichestFromDisk = richest;
+                  });
               }
 
               private long getPlayerBalance(UUID uuid) {
@@ -411,12 +424,8 @@ jobs:
                       }
                   } catch (Throwable ignored) {}
 
-                  File balFile = new File(eco.getDataFolder(), "balances.yml");
-                  if (balFile.exists()) {
-                      YamlConfiguration yml = YamlConfiguration.loadConfiguration(balFile);
-                      return Math.max(0L, yml.getLong(uuid.toString(), 0L));
-                  }
-                  return 0L;
+                  scheduleDiskBalanceRefreshIfNeeded(eco);
+                  return diskBalCache.getOrDefault(uuid, 0L);
               }
 
               private String formatMoney(long amount) {
@@ -1014,5 +1023,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsRanks-1.3.3
-          path: target/StrudsRanks-1.3.3.jar
+          name: StrudsRanks-1.3.4
+          path: target/StrudsRanks-1.3.4.jar
