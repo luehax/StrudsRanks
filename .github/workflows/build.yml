@@ -19,15 +19,15 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsRanks
-          version: 1.3.5
+          version: 1.4.0
           main: com.strudsen.ranks.StrudsRanks
           api-version: '1.21'
-          description: "Stackable OWNER, DADDY, ADMIN, MEDIA, SIN, SINNER, SINNING, IMMORAL, #1 BALTOP ranks, above-head nametags, and custom sleek Tab list"
+          description: "Stackable OWNER, DADDY, ADMIN, MEDIA, SIN, SINNER, SINNING, IMMORAL, custom OP /rank add titles, #1 BALTOP ranks, above-head nametags, and custom sleek Tab list"
           softdepend: [StrudEconomy, DonutEconomy, StrudSMPCore, StrudsHomes]
           commands:
             rank:
               description: Assign or check a player's rank (OP only)
-              usage: "/rank <set|remove|check|baltop> [player] [sin|sinner|sinning|immoral|owner|daddy|admin|media|default]"
+              usage: "/rank <set|add|remove|check|baltop> ..."
               permission: strudsranks.admin
           permissions:
             strudsranks.admin:
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsRanks</artifactId>
-              <version>1.3.5</version>
+              <version>1.4.0</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -94,6 +94,7 @@ jobs:
           import org.bukkit.command.CommandExecutor;
           import org.bukkit.command.CommandSender;
           import org.bukkit.command.TabCompleter;
+          import org.bukkit.configuration.ConfigurationSection;
           import org.bukkit.configuration.file.YamlConfiguration;
           import org.bukkit.entity.Player;
           import org.bukkit.event.EventHandler;
@@ -140,15 +141,75 @@ jobs:
               private static final TextColor C_CORAL = TextColor.color(0xFB7185);
               private static final TextColor C_CYAN = TextColor.color(0x38BDF8);
 
+              public record CustomRank(
+                      String title,
+                      String colorRaw,
+                      TextColor color,
+                      boolean bold,
+                      int sinMultiplier,
+                      int maxHomes,
+                      int maxAuctions,
+                      boolean staff,
+                      int tabSortWeight
+              ) {
+                  public Component getPrefixComponent() {
+                      String display = "[" + title + "]";
+                      return bold
+                              ? Component.text(display, color, TextDecoration.BOLD)
+                              : Component.text(display, color);
+                  }
+
+                  public boolean hasExtraPerks() {
+                      return staff
+                              || sinMultiplier != Rank.DEFAULT.sinMultiplier
+                              || maxHomes != Rank.DEFAULT.maxHomes
+                              || maxAuctions != Rank.DEFAULT.maxAuctions;
+                  }
+
+                  public String cacheKey() {
+                      return title + "|" + color.asHexString() + "|" + bold + "|" + tabSortWeight + "|" + staff;
+                  }
+              }
+
               private File file;
+              private File customFile;
               private YamlConfiguration config;
               private final Map<UUID, Rank> playerRanks = new HashMap<>();
+              private final Map<UUID, CustomRank> customRanks = new HashMap<>();
               private final Set<UUID> spectatorUnlisted = new HashSet<>();
               private UUID currentBaltopLeader = null;
+
+              // Cached reflection handles (resolved ONCE — eliminates 100% of Class.forName / JAR scanning lag spikes!)
+              private boolean hooksInitialized = false;
+              private Method vanishApiIsInvisible = null;
+              private Plugin essentialsPlugin = null;
+              private Method essentialsGetUser = null;
+              private final List<Plugin> customVanishPlugins = new ArrayList<>();
+              private final Map<Plugin, List<Method>> customVanishPlayerMethods = new HashMap<>();
+              private final Map<Plugin, List<Method>> customVanishUuidMethods = new HashMap<>();
+              private final Map<Plugin, List<Field>> customVanishFields = new HashMap<>();
+              private Plugin cachedEcoPlugin = null;
+              private Method ecoGetBaltopFirst = null;
+              private Method ecoGetBalance = null;
+              private Field ecoBalancesField = null;
+
+              // Per-player cached visual signatures so unchanged packets are never resent every 2s
+              private final Map<UUID, String> lastTabNameSig = new HashMap<>();
+              private final Map<UUID, Integer> lastSentPing = new HashMap<>();
+              private final Map<UUID, String> lastSentBal = new HashMap<>();
+              private final Map<UUID, String> lastTeamKeyByPlayer = new HashMap<>();
+              private final Set<Integer> initializedBoardIds = new HashSet<>();
+
+              // Pre-built static gradient components (allocated once instead of 75x per refresh)
+              private Component cachedTopDivider;
+              private Component cachedBottomDivider;
+              private Component cachedHeaderTitle;
+              private Component cachedFooterDomain;
 
               @Override
               public void onEnable() {
                   this.file = new File(getDataFolder(), "ranks.yml");
+                  this.customFile = new File(getDataFolder(), "custom_ranks.yml");
                   loadRanks();
 
                   if (getCommand("rank") != null) {
@@ -157,7 +218,15 @@ jobs:
                   }
                   getServer().getPluginManager().registerEvents(this, this);
 
+                  this.cachedTopDivider = gradientText("━━━━━━━━━━━━━━━━━━━━━━", 0xD63384, 0xA855F7, false);
+                  this.cachedBottomDivider = gradientText("━━━━━━━━━━━━━━━━━━━━━━", 0xA855F7, 0xD63384, false);
+                  this.cachedHeaderTitle = Component.text("✦ ", C_DARK_PINK, TextDecoration.BOLD)
+                          .append(gradientText("StrudSMP", 0xFF4FA3, 0x9333EA, true))
+                          .append(Component.text(" ✦", C_PURPLE, TextDecoration.BOLD));
+                  this.cachedFooterDomain = gradientText("play.strudsmp.net", 0xD63384, 0xA855F7, false);
+
                   Bukkit.getScheduler().runTaskLater(this, () -> {
+                      initPluginHooks();
                       refreshBaltopLeader(false);
                       refreshAllTabAndTags();
                   }, 5L);
@@ -168,7 +237,7 @@ jobs:
                       refreshAllTabAndTags();
                   }, 40L, 40L);
 
-                  getLogger().info("StrudsRanks v1.3.5 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner/Daddy staff counter active.");
+                  getLogger().info("StrudsRanks v1.4.0 enabled! Custom sleek Tab list, rank sorting, ping column & OP/Admin/Owner/Daddy staff counter active.");
               }
 
               @Override
@@ -187,49 +256,117 @@ jobs:
                   saveRanks();
               }
 
+              private static final String[] VANISH_META_KEYS = {"vanished", "Vanished", "supervanish", "superVanished", "isVanished"};
+
+              private void initPluginHooks() {
+                  if (hooksInitialized) return;
+                  hooksInitialized = true;
+
+                  // 1. Check SuperVanish / PremiumVanish ONCE at startup (never call Class.forName on the tick loop!)
+                  try {
+                      Class<?> api = Class.forName("de.myzelyam.api.vanish.VanishAPI");
+                      vanishApiIsInvisible = api.getMethod("isInvisible", Player.class);
+                  } catch (Throwable ignored) {
+                      vanishApiIsInvisible = null;
+                  }
+
+                  // 2. Cache Essentials hook ONCE
+                  Plugin ess = Bukkit.getPluginManager().getPlugin("Essentials");
+                  if (ess != null && ess.isEnabled()) {
+                      try {
+                          essentialsGetUser = ess.getClass().getMethod("getUser", Player.class);
+                          essentialsPlugin = ess;
+                      } catch (Throwable ignored) {}
+                  }
+
+                  // 3. Cache any custom vanish plugin methods/fields ONCE
+                  String[] methodNames = {"isVanished", "isSuperVanished", "isInvisible", "isHidden", "inSuperVanish", "isInVanish"};
+                  for (Plugin pl : Bukkit.getPluginManager().getPlugins()) {
+                      if (!pl.isEnabled()) continue;
+                      if (!pl.getName().toLowerCase(Locale.ROOT).contains("vanish")) continue;
+                      Class<?> cls = pl.getClass();
+                      List<Method> pMethods = new ArrayList<>();
+                      List<Method> uMethods = new ArrayList<>();
+                      List<Field> vFields = new ArrayList<>();
+                      for (String mn : methodNames) {
+                          try { pMethods.add(cls.getMethod(mn, Player.class)); } catch (Throwable ignored) {}
+                          try { uMethods.add(cls.getMethod(mn, UUID.class)); } catch (Throwable ignored) {}
+                      }
+                      try {
+                          for (Field f : cls.getDeclaredFields()) {
+                              String fn = f.getName().toLowerCase(Locale.ROOT);
+                              if (fn.contains("vanish") || fn.contains("hidden") || fn.contains("invisible") || fn.contains("sv")) {
+                                  f.setAccessible(true);
+                                  vFields.add(f);
+                              }
+                          }
+                      } catch (Throwable ignored) {}
+                      if (!pMethods.isEmpty() || !uMethods.isEmpty() || !vFields.isEmpty()) {
+                          customVanishPlugins.add(pl);
+                          customVanishPlayerMethods.put(pl, pMethods);
+                          customVanishUuidMethods.put(pl, uMethods);
+                          customVanishFields.put(pl, vFields);
+                      }
+                  }
+
+                  // 4. Cache StrudEconomy / DonutEconomy reflection handles ONCE
+                  Plugin eco = Bukkit.getPluginManager().getPlugin("StrudEconomy");
+                  if (eco == null) eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
+                  if (eco != null && eco.isEnabled()) {
+                      cachedEcoPlugin = eco;
+                      try { ecoGetBaltopFirst = eco.getClass().getMethod("getBaltopFirst"); } catch (Throwable ignored) {}
+                      try { ecoGetBalance = eco.getClass().getMethod("getBalance", UUID.class); } catch (Throwable ignored) {}
+                      try {
+                          Field bf = eco.getClass().getDeclaredField("balances");
+                          bf.setAccessible(true);
+                          ecoBalancesField = bf;
+                      } catch (Throwable ignored) {}
+                  }
+              }
+
               private boolean isVanished(Player p) {
                   if (p == null) return false;
+                  if (!hooksInitialized) initPluginHooks();
 
-                  // 1. Standard Bukkit metadata used by SuperVanish, PremiumVanish, EssentialsX, CMI, VanishNoPacket, etc.
-                  for (String metaKey : List.of("vanished", "Vanished", "supervanish", "superVanished", "isVanished")) {
+                  // 1. Standard Bukkit metadata used by SuperVanish, PremiumVanish, EssentialsX, CMI, etc.
+                  for (String metaKey : VANISH_META_KEYS) {
+                      if (!p.hasMetadata(metaKey)) continue;
                       for (MetadataValue meta : p.getMetadata(metaKey)) {
                           if (meta.asBoolean()) return true;
                       }
                   }
 
-                  // 2. SuperVanish / PremiumVanish official API (safe reflection)
-                  try {
-                      Class<?> api = Class.forName("de.myzelyam.api.vanish.VanishAPI");
-                      Method isInv = api.getMethod("isInvisible", Player.class);
-                      Object res = isInv.invoke(null, p);
-                      if (Boolean.TRUE.equals(res)) return true;
-                  } catch (Throwable ignored) {}
-
-                  // 3. EssentialsX / Essentials /vanish API (safe reflection)
-                  Plugin ess = Bukkit.getPluginManager().getPlugin("Essentials");
-                  if (ess != null && ess.isEnabled()) {
+                  // 2. Cached SuperVanish / PremiumVanish API (zero classloader lookups!)
+                  if (vanishApiIsInvisible != null) {
                       try {
-                          Object user = ess.getClass().getMethod("getUser", Player.class).invoke(ess, p);
+                          if (Boolean.TRUE.equals(vanishApiIsInvisible.invoke(null, p))) return true;
+                      } catch (Throwable ignored) {}
+                  }
+
+                  // 3. Cached EssentialsX / Essentials hook
+                  if (essentialsPlugin != null && essentialsPlugin.isEnabled() && essentialsGetUser != null) {
+                      try {
+                          Object user = essentialsGetUser.invoke(essentialsPlugin, p);
                           if (user != null) {
                               for (String mName : List.of("isVanished", "isHidden")) {
                                   try {
-                                      Object res = user.getClass().getMethod(mName).invoke(user);
-                                      if (Boolean.TRUE.equals(res)) return true;
+                                      if (Boolean.TRUE.equals(user.getClass().getMethod(mName).invoke(user))) return true;
                                   } catch (Throwable ignored) {}
                               }
                           }
                       } catch (Throwable ignored) {}
                   }
 
-                  // 4. Generic reflection for any loaded plugin with "vanish" in its name (custom /sv or /vanish plugins)
-                  for (Plugin pl : Bukkit.getPluginManager().getPlugins()) {
-                      if (!pl.isEnabled()) continue;
-                      String plName = pl.getName().toLowerCase(Locale.ROOT);
-                      if (!plName.contains("vanish")) continue;
-                      if (checkVanishPlugin(pl, p)) return true;
+                  // 4. Cached custom vanish plugin checks
+                  if (!customVanishPlugins.isEmpty()) {
+                      UUID uid = p.getUniqueId();
+                      for (Plugin pl : customVanishPlugins) {
+                          if (!pl.isEnabled()) continue;
+                          if (checkVanishPlugin(pl, p, uid)) return true;
+                      }
                   }
 
-                  // 5. Fallback: if another online player cannot see p via Bukkit's Player#canSee (Paper hidePlayer)
+                  // 5. Fallback: if another online player cannot see p via Paper hidePlayer
                   for (Player other : Bukkit.getOnlinePlayers()) {
                       if (!other.isOnline() || other.equals(p)) continue;
                       if (!other.canSee(p)) return true;
@@ -238,24 +375,15 @@ jobs:
                   return false;
               }
 
-              private boolean checkVanishPlugin(Plugin pl, Player p) {
-                  Class<?> cls = pl.getClass();
-                  UUID uid = p.getUniqueId();
-                  for (String mName : List.of("isVanished", "isSuperVanished", "isInvisible", "isHidden", "inSuperVanish", "isInVanish")) {
-                      try {
-                          Method m = cls.getMethod(mName, Player.class);
-                          if (Boolean.TRUE.equals(m.invoke(pl, p))) return true;
-                      } catch (Throwable ignored) {}
-                      try {
-                          Method m = cls.getMethod(mName, UUID.class);
-                          if (Boolean.TRUE.equals(m.invoke(pl, uid))) return true;
-                      } catch (Throwable ignored) {}
+              private boolean checkVanishPlugin(Plugin pl, Player p, UUID uid) {
+                  for (Method m : customVanishPlayerMethods.getOrDefault(pl, Collections.emptyList())) {
+                      try { if (Boolean.TRUE.equals(m.invoke(pl, p))) return true; } catch (Throwable ignored) {}
                   }
-                  try {
-                      for (Field f : cls.getDeclaredFields()) {
-                          String fn = f.getName().toLowerCase(Locale.ROOT);
-                          if (!fn.contains("vanish") && !fn.contains("hidden") && !fn.contains("invisible") && !fn.contains("sv")) continue;
-                          f.setAccessible(true);
+                  for (Method m : customVanishUuidMethods.getOrDefault(pl, Collections.emptyList())) {
+                      try { if (Boolean.TRUE.equals(m.invoke(pl, uid))) return true; } catch (Throwable ignored) {}
+                  }
+                  for (Field f : customVanishFields.getOrDefault(pl, Collections.emptyList())) {
+                      try {
                           Object val = f.get(pl);
                           if (val instanceof Collection<?> col && (col.contains(uid) || col.contains(p) || col.contains(p.getName()))) {
                               return true;
@@ -266,8 +394,8 @@ jobs:
                               if (mv == null) mv = map.get(p.getName());
                               if (!(mv instanceof Boolean b) || b) return true;
                           }
-                      }
-                  } catch (Throwable ignored) {}
+                      } catch (Throwable ignored) {}
+                  }
                   return false;
               }
 
@@ -281,6 +409,8 @@ jobs:
               public boolean isStaff(Player player) {
                   if (player == null) return false;
                   if (player.isOp()) return true;
+                  CustomRank cr = customRanks.get(player.getUniqueId());
+                  if (cr != null) return cr.staff();
                   Rank r = getStoredRank(player.getUniqueId());
                   return r == Rank.ADMIN || r == Rank.OWNER || r == Rank.DADDY;
               }
@@ -341,36 +471,38 @@ jobs:
               }
 
               private UUID findRichestPlayerUuid() {
-                  Plugin eco = Bukkit.getPluginManager().getPlugin("StrudEconomy");
-                  if (eco == null) eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
-                  if (eco == null) return null;
+                  if (!hooksInitialized) initPluginHooks();
+                  Plugin eco = cachedEcoPlugin;
+                  if (eco == null || !eco.isEnabled()) return cachedRichestFromDisk;
 
-                  try {
-                      Method m = eco.getClass().getMethod("getBaltopFirst");
-                      Object res = m.invoke(eco);
-                      if (res instanceof UUID topId) return topId;
-                  } catch (Exception ignored) {}
+                  if (ecoGetBaltopFirst != null) {
+                      try {
+                          Object res = ecoGetBaltopFirst.invoke(eco);
+                          if (res instanceof UUID topId) return topId;
+                      } catch (Exception ignored) {}
+                  }
 
-                  try {
-                      Field f = eco.getClass().getDeclaredField("balances");
-                      f.setAccessible(true);
-                      Object mapObj = f.get(eco);
-                      if (mapObj instanceof Map<?, ?> rawMap) {
-                          UUID richest = null;
-                          long highest = 0L;
-                          for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
-                              if (entry.getKey() instanceof UUID id && entry.getValue() instanceof Number num) {
-                                  long bal = num.longValue();
-                                  if (bal > highest) {
-                                      highest = bal;
-                                      richest = id;
+                  if (ecoBalancesField != null) {
+                      try {
+                          Object mapObj = ecoBalancesField.get(eco);
+                          if (mapObj instanceof Map<?, ?> rawMap) {
+                              UUID richest = null;
+                              long highest = 0L;
+                              for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+                                  if (entry.getKey() instanceof UUID id && entry.getValue() instanceof Number num) {
+                                      long bal = num.longValue();
+                                      if (bal > highest) {
+                                          highest = bal;
+                                          richest = id;
+                                      }
                                   }
                               }
+                              if (richest != null) return richest;
                           }
-                          if (richest != null) return richest;
-                      }
-                  } catch (Exception ignored) {}
+                      } catch (Exception ignored) {}
+                  }
 
+                  scheduleDiskBalanceRefreshIfNeeded(eco);
                   return cachedRichestFromDisk;
               }
 
@@ -404,25 +536,26 @@ jobs:
               }
 
               private long getPlayerBalance(UUID uuid) {
-                  Plugin eco = Bukkit.getPluginManager().getPlugin("StrudEconomy");
-                  if (eco == null) eco = Bukkit.getPluginManager().getPlugin("DonutEconomy");
+                  if (!hooksInitialized) initPluginHooks();
+                  Plugin eco = cachedEcoPlugin;
                   if (eco == null || !eco.isEnabled()) return 0L;
 
-                  try {
-                      Method m = eco.getClass().getMethod("getBalance", UUID.class);
-                      Object res = m.invoke(eco, uuid);
-                      if (res instanceof Number n) return Math.max(0L, n.longValue());
-                  } catch (Throwable ignored) {}
+                  if (ecoGetBalance != null) {
+                      try {
+                          Object res = ecoGetBalance.invoke(eco, uuid);
+                          if (res instanceof Number n) return Math.max(0L, n.longValue());
+                      } catch (Throwable ignored) {}
+                  }
 
-                  try {
-                      Field f = eco.getClass().getDeclaredField("balances");
-                      f.setAccessible(true);
-                      Object mapObj = f.get(eco);
-                      if (mapObj instanceof Map<?, ?> rawMap) {
-                          Object val = rawMap.get(uuid);
-                          if (val instanceof Number n) return Math.max(0L, n.longValue());
-                      }
-                  } catch (Throwable ignored) {}
+                  if (ecoBalancesField != null) {
+                      try {
+                          Object mapObj = ecoBalancesField.get(eco);
+                          if (mapObj instanceof Map<?, ?> rawMap) {
+                              Object val = rawMap.get(uuid);
+                              if (val instanceof Number n) return Math.max(0L, n.longValue());
+                          }
+                      } catch (Throwable ignored) {}
+                  }
 
                   scheduleDiskBalanceRefreshIfNeeded(eco);
                   return diskBalCache.getOrDefault(uuid, 0L);
@@ -445,6 +578,14 @@ jobs:
                   return playerRanks.getOrDefault(uuid, Rank.DEFAULT);
               }
 
+              public CustomRank getCustomRank(UUID uuid) {
+                  return customRanks.get(uuid);
+              }
+
+              private boolean hasManualRank(UUID uuid) {
+                  return customRanks.containsKey(uuid) || getStoredRank(uuid) != Rank.DEFAULT;
+              }
+
               public boolean isBaltopLeader(UUID uuid) {
                   return currentBaltopLeader != null && currentBaltopLeader.equals(uuid);
               }
@@ -461,11 +602,14 @@ jobs:
               }
 
               public String getRankName(UUID uuid) {
+                  CustomRank cr = customRanks.get(uuid);
+                  if (cr != null) return cr.title();
                   return getRank(uuid).name();
               }
 
               public int getSinMultiplier(UUID uuid) {
-                  int total = getStoredRank(uuid).sinMultiplier;
+                  CustomRank cr = customRanks.get(uuid);
+                  int total = (cr != null) ? cr.sinMultiplier() : getStoredRank(uuid).sinMultiplier;
                   if (isBaltopLeader(uuid)) {
                       total += BALTOP_BONUS_SIN_MULT;
                   }
@@ -473,7 +617,8 @@ jobs:
               }
 
               public int getMaxHomes(UUID uuid) {
-                  int total = getStoredRank(uuid).maxHomes;
+                  CustomRank cr = customRanks.get(uuid);
+                  int total = (cr != null) ? cr.maxHomes() : getStoredRank(uuid).maxHomes;
                   if (isBaltopLeader(uuid)) {
                       total += BALTOP_BONUS_HOMES;
                   }
@@ -481,7 +626,8 @@ jobs:
               }
 
               public int getMaxAuctions(UUID uuid) {
-                  int total = getStoredRank(uuid).maxAuctions;
+                  CustomRank cr = customRanks.get(uuid);
+                  int total = (cr != null) ? cr.maxAuctions() : getStoredRank(uuid).maxAuctions;
                   if (isBaltopLeader(uuid)) {
                       total += BALTOP_BONUS_AUCTIONS;
                   }
@@ -489,6 +635,10 @@ jobs:
               }
 
               private int getSortPriority(UUID uuid) {
+                  CustomRank cr = customRanks.get(uuid);
+                  if (cr != null) {
+                      return cr.tabSortWeight();
+                  }
                   Rank stored = getStoredRank(uuid);
                   if (stored != Rank.DEFAULT) {
                       return stored.tabSortWeight;
@@ -505,15 +655,18 @@ jobs:
               }
 
               private Component buildPrefixOnly(UUID uuid) {
+                  CustomRank cr = customRanks.get(uuid);
                   Rank stored = getStoredRank(uuid);
                   boolean baltop = isBaltopLeader(uuid);
 
-                  if (stored == Rank.DEFAULT && !baltop) {
+                  if (cr == null && stored == Rank.DEFAULT && !baltop) {
                       return Component.empty();
                   }
 
                   Component tag = Component.empty();
-                  if (stored != Rank.DEFAULT) {
+                  if (cr != null) {
+                      tag = tag.append(cr.getPrefixComponent()).append(Component.text(" "));
+                  } else if (stored != Rank.DEFAULT) {
                       tag = tag.append(stored.getPrefixComponent()).append(Component.text(" "));
                   }
                   if (baltop) {
@@ -523,10 +676,9 @@ jobs:
               }
 
               private Component buildDisplayName(UUID uuid, String playerName, NamedTextColor defaultNameColor) {
-                  Rank stored = getStoredRank(uuid);
                   boolean baltop = isBaltopLeader(uuid);
 
-                  if (stored == Rank.DEFAULT && !baltop) {
+                  if (!hasManualRank(uuid) && !baltop) {
                       return Component.text(playerName, defaultNameColor);
                   }
 
@@ -551,14 +703,19 @@ jobs:
               }
 
               private void refreshAllTabAndTags() {
-                  Set<Scoreboard> boards = collectActiveScoreboards();
                   Collection<? extends Player> onlinePlayers = Bukkit.getOnlinePlayers();
+                  if (onlinePlayers.isEmpty()) return;
+
+                  Set<Scoreboard> boards = collectActiveScoreboards();
+                  Set<Scoreboard> freshBoards = new HashSet<>();
 
                   // Pre-register PLAYER_LIST ping & BELOW_NAME balance objectives on every active scoreboard (never touches SIDEBAR)
                   for (Scoreboard sb : boards) {
+                      boolean isFresh = initializedBoardIds.add(System.identityHashCode(sb));
                       Objective pingObj = sb.getObjective(TAB_PING_OBJ);
                       if (pingObj == null) {
                           pingObj = sb.registerNewObjective(TAB_PING_OBJ, Criteria.DUMMY, Component.text("Ping", C_LABEL), RenderType.INTEGER);
+                          isFresh = true;
                       }
                       if (pingObj.getDisplaySlot() != DisplaySlot.PLAYER_LIST) {
                           pingObj.setDisplaySlot(DisplaySlot.PLAYER_LIST);
@@ -568,36 +725,47 @@ jobs:
                       if (balObj == null) {
                           balObj = sb.registerNewObjective(BELOW_BAL_OBJ, Criteria.DUMMY, Component.empty(), RenderType.INTEGER);
                           balObj.numberFormat(NumberFormat.blank());
+                          isFresh = true;
                       }
                       if (balObj.getDisplaySlot() != DisplaySlot.BELOW_NAME) {
                           balObj.setDisplaySlot(DisplaySlot.BELOW_NAME);
                       }
+                      if (isFresh) freshBoards.add(sb);
                   }
 
-                  // Apply rank-sorted teams, tab names & live right-side ping scores
+                  // Compute vanished + staff states ONCE per online player (O(N) instead of O(N^2)!)
+                  Set<UUID> vanishedSet = new HashSet<>();
+                  Set<UUID> staffSet = new HashSet<>();
+                  for (Player p : onlinePlayers) {
+                      if (!p.isOnline()) continue;
+                      UUID pid = p.getUniqueId();
+                      if (isVanished(p)) vanishedSet.add(pid);
+                      if (isStaff(p)) staffSet.add(pid);
+                  }
+
+                  // Apply rank-sorted teams, tab names & live right-side ping/balance scores (diff-cached so unchanged scores cost 0 packets!)
                   for (Player target : onlinePlayers) {
-                      applyVisualTagToBoards(target, boards);
+                      applyVisualTagToBoards(target, boards, freshBoards);
                   }
 
                   // Hide staff/OPs in Spectator (/gmsp) from the Tab player list completely, and restore when they leave Spectator
-                  syncSpectatorTabVisibility(onlinePlayers);
+                  syncSpectatorTabVisibility(onlinePlayers, vanishedSet, staffSet);
 
                   // Update sleek Tab header & footer for each viewer
                   for (Player viewer : onlinePlayers) {
-                      updateTabHeaderFooter(viewer, onlinePlayers);
+                      updateTabHeaderFooter(viewer, onlinePlayers, vanishedSet, staffSet);
                   }
               }
 
-              private void syncSpectatorTabVisibility(Collection<? extends Player> onlinePlayers) {
+              private void syncSpectatorTabVisibility(Collection<? extends Player> onlinePlayers, Set<UUID> vanishedSet, Set<UUID> staffSet) {
                   for (Player target : onlinePlayers) {
                       if (!target.isOnline()) continue;
                       UUID tid = target.getUniqueId();
-                      boolean vanished = isVanished(target);
-                      boolean hideInTab = isStaff(target) && target.getGameMode() == GameMode.SPECTATOR;
+                      boolean vanished = vanishedSet.contains(tid);
+                      boolean hideInTab = staffSet.contains(tid) && target.getGameMode() == GameMode.SPECTATOR;
 
                       if (hideInTab) {
                           spectatorUnlisted.add(tid);
-                          // Only touch non-vanished players via Paper's unlistPlayer so SuperVanish / vanish plugins keep full control
                           if (!vanished) {
                               for (Player viewer : onlinePlayers) {
                                   if (!viewer.isOnline() || !viewer.canSee(target)) continue;
@@ -625,71 +793,100 @@ jobs:
 
               private void applyVisualTag(Player player) {
                   Set<Scoreboard> boards = collectActiveScoreboards();
-                  applyVisualTagToBoards(player, boards);
+                  applyVisualTagToBoards(player, boards, boards);
               }
 
-              private void applyVisualTagToBoards(Player target, Set<Scoreboard> boards) {
+              private void applyVisualTagToBoards(Player target, Set<Scoreboard> boards, Set<Scoreboard> forceBoards) {
                   UUID uuid = target.getUniqueId();
+                  CustomRank custom = customRanks.get(uuid);
+                  Rank stored = getStoredRank(uuid);
                   boolean baltop = isBaltopLeader(uuid);
-                  Component prefix = buildPrefixOnly(uuid);
-                  NamedTextColor nameColor = baltop ? NamedTextColor.GOLD : NamedTextColor.WHITE;
                   String teamName = buildTeamName(uuid);
+                  String rankSig = (custom != null) ? ("C:" + custom.cacheKey()) : ("R:" + stored.name());
+                  String rankKey = teamName + ":" + rankSig + ":" + baltop;
                   int ping = Math.max(0, target.getPing());
-                  TextColor pCol = pingColor(ping);
                   long balance = getPlayerBalance(uuid);
                   String formattedBal = formatMoney(balance);
 
-                  // Set Tab display name
-                  target.playerListName(buildDisplayName(uuid, target.getName(), NamedTextColor.WHITE));
+                  boolean rankChanged = !rankKey.equals(lastTeamKeyByPlayer.get(uuid));
+                  Integer prevPing = lastSentPing.get(uuid);
+                  boolean pingChanged = (prevPing == null || prevPing != ping);
+                  boolean balChanged = !formattedBal.equals(lastSentBal.get(uuid));
+
+                  // Only resend playerListName if rank/baltop tag changed
+                  if (!rankKey.equals(lastTabNameSig.get(uuid))) {
+                      target.playerListName(buildDisplayName(uuid, target.getName(), NamedTextColor.WHITE));
+                      lastTabNameSig.put(uuid, rankKey);
+                  }
+
+                  boolean hasForced = forceBoards != null && !forceBoards.isEmpty();
+                  if (!rankChanged && !pingChanged && !balChanged && !hasForced) {
+                      return;
+                  }
+
+                  Component prefix = (rankChanged || hasForced) ? buildPrefixOnly(uuid) : null;
+                  NamedTextColor nameColor = baltop ? NamedTextColor.GOLD : NamedTextColor.WHITE;
+                  NumberFormat pingFmt = (pingChanged || hasForced)
+                          ? NumberFormat.fixed(Component.text("Ping: ", C_LABEL).append(Component.text(ping + "ms", pingColor(ping))))
+                          : null;
+                  NumberFormat balFmt = (balChanged || hasForced)
+                          ? NumberFormat.fixed(Component.text(formattedBal, C_MINT))
+                          : null;
+                  int balScore = (int) Math.min(Integer.MAX_VALUE, balance);
+                  String name = target.getName();
 
                   for (Scoreboard sb : boards) {
-                      Team existing = sb.getEntryTeam(target.getName());
-                      if (existing != null && !existing.getName().equals(teamName)) {
-                          existing.removeEntry(target.getName());
-                          if (existing.getName().startsWith("sr") && existing.getEntries().isEmpty()) {
-                              try { existing.unregister(); } catch (Throwable ignored) {}
+                      boolean forceThis = hasForced && forceBoards.contains(sb);
+                      Team existing = sb.getEntryTeam(name);
+                      boolean needsTeamSync = rankChanged || forceThis || existing == null || !existing.getName().equals(teamName);
+
+                      if (needsTeamSync) {
+                          if (existing != null && !existing.getName().equals(teamName)) {
+                              existing.removeEntry(name);
+                              if (existing.getName().startsWith("sr") && existing.getEntries().isEmpty()) {
+                                  try { existing.unregister(); } catch (Throwable ignored) {}
+                              }
+                          }
+                          Team team = sb.getTeam(teamName);
+                          if (team == null) {
+                              team = sb.registerNewTeam(teamName);
+                          }
+                          team.prefix(prefix != null ? prefix : buildPrefixOnly(uuid));
+                          team.color(nameColor);
+                          if (!team.hasEntry(name)) {
+                              team.addEntry(name);
                           }
                       }
 
-                      Team team = sb.getTeam(teamName);
-                      if (team == null) {
-                          team = sb.registerNewTeam(teamName);
-                      }
-                      team.prefix(prefix);
-                      team.color(nameColor);
-                      if (!team.hasEntry(target.getName())) {
-                          team.addEntry(target.getName());
+                      if (pingChanged || forceThis) {
+                          Objective pingObj = sb.getObjective(TAB_PING_OBJ);
+                          if (pingObj != null) {
+                              Score sc = pingObj.getScore(name);
+                              sc.setScore(ping);
+                              sc.numberFormat(pingFmt);
+                          }
                       }
 
-                      // Update right-side Ping display next to the signal bars
-                      Objective pingObj = sb.getObjective(TAB_PING_OBJ);
-                      if (pingObj == null) {
-                          pingObj = sb.registerNewObjective(TAB_PING_OBJ, Criteria.DUMMY, Component.text("Ping", C_LABEL), RenderType.INTEGER);
-                          pingObj.setDisplaySlot(DisplaySlot.PLAYER_LIST);
+                      if (balChanged || forceThis) {
+                          Objective balObj = sb.getObjective(BELOW_BAL_OBJ);
+                          if (balObj != null) {
+                              Score balSc = balObj.getScore(name);
+                              balSc.setScore(balScore);
+                              balSc.numberFormat(balFmt);
+                          }
                       }
-                      Score sc = pingObj.getScore(target.getName());
-                      sc.setScore(ping);
-                      sc.numberFormat(NumberFormat.fixed(
-                              Component.text("Ping: ", C_LABEL)
-                                      .append(Component.text(ping + "ms", pCol))
-                      ));
-
-                      // Update above-head (BELOW_NAME) live balance display under the player's nametag
-                      Objective balObj = sb.getObjective(BELOW_BAL_OBJ);
-                      if (balObj == null) {
-                          balObj = sb.registerNewObjective(BELOW_BAL_OBJ, Criteria.DUMMY, Component.empty(), RenderType.INTEGER);
-                          balObj.numberFormat(NumberFormat.blank());
-                          balObj.setDisplaySlot(DisplaySlot.BELOW_NAME);
-                      }
-                      Score balSc = balObj.getScore(target.getName());
-                      balSc.setScore((int) Math.min(Integer.MAX_VALUE, balance));
-                      balSc.numberFormat(NumberFormat.fixed(
-                              Component.text(formattedBal, C_MINT)
-                      ));
                   }
+
+                  lastTeamKeyByPlayer.put(uuid, rankKey);
+                  lastSentPing.put(uuid, ping);
+                  lastSentBal.put(uuid, formattedBal);
               }
 
-              private void cleanupLeavingPlayerTeams(String playerName) {
+              private void cleanupLeavingPlayerTeams(UUID leavingId, String playerName) {
+                  lastTabNameSig.remove(leavingId);
+                  lastSentPing.remove(leavingId);
+                  lastSentBal.remove(leavingId);
+                  lastTeamKeyByPlayer.remove(leavingId);
                   for (Scoreboard sb : collectActiveScoreboards()) {
                       Team existing = sb.getEntryTeam(playerName);
                       if (existing != null && existing.getName().startsWith("sr")) {
@@ -702,37 +899,31 @@ jobs:
                   }
               }
 
-              private void updateTabHeaderFooter(Player viewer, Collection<? extends Player> onlinePlayers) {
+              private void updateTabHeaderFooter(Player viewer, Collection<? extends Player> onlinePlayers, Set<UUID> vanishedSet, Set<UUID> staffSet) {
                   int onlineCount = 0;
                   int staffCount = 0;
 
                   for (Player p : onlinePlayers) {
                       if (!p.isOnline()) continue;
-                      boolean vanished = isVanished(p) || (!p.equals(viewer) && !viewer.canSee(p));
-                      boolean spectator = (p.getGameMode() == GameMode.SPECTATOR);
-
-                      // Vanished players (/sv, /vanish, SuperVanish, EssentialsX, etc.) never count in Online Players or Online Staff
+                      UUID pid = p.getUniqueId();
+                      boolean vanished = vanishedSet.contains(pid) || (!p.equals(viewer) && !viewer.canSee(p));
                       if (vanished) continue;
 
-                      // Staff in Spectator (/gmsp) are also hidden from Online Players & Online Staff so staff spectating never leaks
-                      if (spectator && isStaff(p)) continue;
+                      boolean isStaffMember = staffSet.contains(pid);
+                      if (isStaffMember && p.getGameMode() == GameMode.SPECTATOR) continue;
 
                       onlineCount++;
-                      if (isStaff(p)) {
+                      if (isStaffMember) {
                           staffCount++;
                       }
                   }
 
                   int viewerPing = Math.max(0, viewer.getPing());
-                  Component topDivider = gradientText("━━━━━━━━━━━━━━━━━━━━━━", 0xD63384, 0xA855F7, false);
-                  Component bottomDivider = gradientText("━━━━━━━━━━━━━━━━━━━━━━", 0xA855F7, 0xD63384, false);
 
                   Component header = Component.empty()
-                          .append(topDivider)
+                          .append(cachedTopDivider)
                           .append(Component.newline())
-                          .append(Component.text("✦ ", C_DARK_PINK, TextDecoration.BOLD))
-                          .append(gradientText("StrudSMP", 0xFF4FA3, 0x9333EA, true))
-                          .append(Component.text(" ✦", C_PURPLE, TextDecoration.BOLD))
+                          .append(cachedHeaderTitle)
                           .append(Component.newline())
                           .append(Component.text("Online Players: ", C_LABEL))
                           .append(Component.text(String.valueOf(onlineCount), C_WHITE, TextDecoration.BOLD))
@@ -745,9 +936,9 @@ jobs:
                           .append(Component.text("Ping: ", C_LABEL))
                           .append(Component.text(viewerPing + "ms", pingColor(viewerPing), TextDecoration.BOLD))
                           .append(Component.text("  ▎  ", C_PURPLE))
-                          .append(gradientText("play.strudsmp.net", 0xD63384, 0xA855F7, false))
+                          .append(cachedFooterDomain)
                           .append(Component.newline())
-                          .append(bottomDivider);
+                          .append(cachedBottomDivider);
 
                   viewer.sendPlayerListHeaderAndFooter(header, footer);
               }
@@ -765,7 +956,7 @@ jobs:
                   String leavingName = event.getPlayer().getName();
                   spectatorUnlisted.remove(leavingId);
                   Bukkit.getScheduler().runTaskLater(this, () -> {
-                      cleanupLeavingPlayerTeams(leavingName);
+                      cleanupLeavingPlayerTeams(leavingId, leavingName);
                       refreshAllTabAndTags();
                   }, 1L);
               }
@@ -821,7 +1012,7 @@ jobs:
               @Override
               public @NotNull Component render(@NotNull Player source, @NotNull Component sourceDisplayName, @NotNull Component message, @NotNull Audience viewer) {
                   UUID uuid = source.getUniqueId();
-                  boolean hasRankOrBaltop = (getStoredRank(uuid) != Rank.DEFAULT) || isBaltopLeader(uuid);
+                  boolean hasRankOrBaltop = hasManualRank(uuid) || isBaltopLeader(uuid);
                   Component namePart = buildDisplayName(uuid, source.getName(), NamedTextColor.GRAY);
 
                   return namePart
@@ -853,7 +1044,7 @@ jobs:
                   }
 
                   if (args.length < 2) {
-                      sender.sendMessage(Component.text("Usage: /rank <set|remove|check|baltop> <player> [sin|sinner|sinning|immoral|owner|daddy|admin|media|default]", NamedTextColor.YELLOW));
+                      sendRankUsage(sender);
                       return true;
                   }
 
@@ -866,12 +1057,15 @@ jobs:
                       case "check" -> {
                           refreshBaltopLeader(false);
                           Component badge = buildDisplayName(uuid, targetName, NamedTextColor.GRAY);
+                          CustomRank cr = customRanks.get(uuid);
+                          String extra = (cr != null && cr.staff()) ? " [Staff]" : "";
                           sender.sendMessage(Component.text("Rank for ", NamedTextColor.YELLOW)
                                   .append(badge)
-                                  .append(Component.text(" -> " + getSinMultiplier(uuid) + "x Sins, " + getMaxHomes(uuid) + " Homes, " + getMaxAuctions(uuid) + " AH slots", NamedTextColor.GRAY)));
+                                  .append(Component.text(" -> " + getSinMultiplier(uuid) + "x Sins, " + getMaxHomes(uuid) + " Homes, " + getMaxAuctions(uuid) + " AH slots" + extra, NamedTextColor.GRAY)));
                       }
                       case "remove" -> {
                           playerRanks.remove(uuid);
+                          customRanks.remove(uuid);
                           saveRanks();
                           refreshBaltopLeader(false);
                           refreshAllTabAndTags();
@@ -879,6 +1073,9 @@ jobs:
                               target.getPlayer().sendMessage(Component.text("Your manual rank has been reset.", NamedTextColor.YELLOW));
                           }
                           sender.sendMessage(Component.text("Removed manual rank from " + targetName + ".", NamedTextColor.GREEN));
+                      }
+                      case "add" -> {
+                          handleAddCustomRank(sender, target, uuid, targetName, args);
                       }
                       case "set" -> {
                           if (args.length < 3) {
@@ -889,10 +1086,11 @@ jobs:
                           try {
                               chosen = Rank.valueOf(args[2].toUpperCase(Locale.ROOT));
                           } catch (IllegalArgumentException e) {
-                              sender.sendMessage(Component.text("Invalid rank! Choose: SIN, SINNER, SINNING, IMMORAL, OWNER, DADDY, ADMIN, MEDIA, or DEFAULT", NamedTextColor.RED));
+                              sender.sendMessage(Component.text("Invalid rank! Choose: SIN, SINNER, SINNING, IMMORAL, OWNER, DADDY, ADMIN, MEDIA, or DEFAULT (or use /rank add for custom ranks!)", NamedTextColor.RED));
                               return true;
                           }
 
+                          customRanks.remove(uuid);
                           if (chosen == Rank.DEFAULT || chosen == Rank.BALTOP) {
                               playerRanks.remove(uuid);
                           } else {
@@ -913,9 +1111,248 @@ jobs:
                           sender.sendMessage(Component.text("Set " + targetName + "'s rank to ", NamedTextColor.GREEN)
                                   .append(effective.getPrefixComponent()));
                       }
-                      default -> sender.sendMessage(Component.text("Usage: /rank <set|remove|check|baltop> <player> [sin|sinner|sinning|immoral|owner|daddy|admin|media|default]", NamedTextColor.YELLOW));
+                      default -> sendRankUsage(sender);
                   }
                   return true;
+              }
+
+              private void sendRankUsage(CommandSender sender) {
+                  sender.sendMessage(Component.text("Usage:", NamedTextColor.GOLD, TextDecoration.BOLD));
+                  sender.sendMessage(Component.text(" • /rank set <player> <sin|sinner|sinning|immoral|owner|daddy|admin|media|default>", NamedTextColor.YELLOW));
+                  sender.sendMessage(Component.text(" • /rank add <player> <rankname> <color> [advantages...]", NamedTextColor.YELLOW));
+                  sender.sendMessage(Component.text("   (Leave advantages blank for title only! Optional: sins:<n>, homes:<n>, ah:<n>, staff, nobold, or preset like owner/admin/immoral/sinner)", NamedTextColor.GRAY));
+                  sender.sendMessage(Component.text(" • /rank <remove|check> <player>  |  /rank baltop", NamedTextColor.YELLOW));
+              }
+
+              private void handleAddCustomRank(CommandSender sender, OfflinePlayer target, UUID uuid, String targetName, String[] args) {
+                  if (args.length < 4) {
+                      sender.sendMessage(Component.text("Usage: /rank add <player> <rankname> <color> [advantages...]", NamedTextColor.YELLOW));
+                      sender.sendMessage(Component.text("Examples: /rank add Steve KING gold  |  /rank add Steve VIP pink sins:4 homes:80 ah:60  |  /rank add Steve MOD cyan admin", NamedTextColor.GRAY));
+                      return;
+                  }
+
+                  String rawTitle = args[2].trim();
+                  while (rawTitle.startsWith("[")) rawTitle = rawTitle.substring(1);
+                  while (rawTitle.endsWith("]")) rawTitle = rawTitle.substring(0, rawTitle.length() - 1);
+                  String cleanTitle = rawTitle.replace('_', ' ').trim();
+                  if (cleanTitle.isEmpty() || cleanTitle.length() > 24) {
+                      sender.sendMessage(Component.text("Rank name must be 1–24 characters! (Use _ for spaces, e.g. CO_OWNER)", NamedTextColor.RED));
+                      return;
+                  }
+
+                  String colorInput = args[3].trim();
+                  TextColor parsedColor = parseRankColor(colorInput);
+                  if (parsedColor == null) {
+                      sender.sendMessage(Component.text("Invalid color '" + colorInput + "'! Try: pink, dark_pink, red, gold, yellow, green, lime, aqua, cyan, blue, purple, white, or a hex code like #FF69B4", NamedTextColor.RED));
+                      return;
+                  }
+
+                  // Default: ZERO extra advantages (title only) unless explicitly specified in args[4+]
+                  int sinMult = Rank.DEFAULT.sinMultiplier;
+                  int maxHomes = Rank.DEFAULT.maxHomes;
+                  int maxAuctions = Rank.DEFAULT.maxAuctions;
+                  boolean staff = false;
+                  boolean bold = true;
+                  int customSort = -1;
+                  boolean anyPerkAdded = false;
+
+                  for (int i = 4; i < args.length; i++) {
+                      String tok = args[i].trim();
+                      if (tok.isEmpty()) continue;
+                      String lower = tok.toLowerCase(Locale.ROOT);
+
+                      // Flags
+                      if (lower.equals("staff")) { staff = true; anyPerkAdded = true; continue; }
+                      if (lower.equals("bold")) { bold = true; continue; }
+                      if (lower.equals("nobold") || lower.equals("plain")) { bold = false; continue; }
+
+                      // Built-in rank perk presets (e.g., owner, admin, daddy, immoral, sinner...)
+                      Rank preset = parsePresetRank(lower);
+                      if (preset != null) {
+                          sinMult = preset.sinMultiplier;
+                          maxHomes = preset.maxHomes;
+                          maxAuctions = preset.maxAuctions;
+                          if (preset == Rank.OWNER || preset == Rank.ADMIN || preset == Rank.DADDY) {
+                              staff = true;
+                          }
+                          anyPerkAdded = true;
+                          continue;
+                      }
+
+                      // Shorthand multiplier like "3x" or "5x"
+                      if (lower.matches("^\\d+x$")) {
+                          int val = parsePositiveInt(lower.substring(0, lower.length() - 1), -1);
+                          if (val >= 1) {
+                              sinMult = Math.min(100, val);
+                              anyPerkAdded = true;
+                              continue;
+                          }
+                      }
+
+                      // Key:Value or Key=Value tokens (sins:4, homes:50, ah:60, staff:true, sort:1, bold:false)
+                      int sep = lower.indexOf(':');
+                      if (sep < 0) sep = lower.indexOf('=');
+                      if (sep > 0 && sep < lower.length() - 1) {
+                          String k = lower.substring(0, sep);
+                          String v = lower.substring(sep + 1);
+                          if (k.equals("sin") || k.equals("sins") || k.equals("sinmult") || k.equals("mult")) {
+                              String numStr = v.endsWith("x") ? v.substring(0, v.length() - 1) : v;
+                              int val = parsePositiveInt(numStr, -1);
+                              if (val < 1) {
+                                  sender.sendMessage(Component.text("Invalid sins value in '" + tok + "'. Example: sins:4", NamedTextColor.RED));
+                                  return;
+                              }
+                              sinMult = Math.min(100, val);
+                              anyPerkAdded = true;
+                              continue;
+                          }
+                          if (k.equals("home") || k.equals("homes") || k.equals("maxhomes")) {
+                              int val = parsePositiveInt(v, -1);
+                              if (val < 1) {
+                                  sender.sendMessage(Component.text("Invalid homes value in '" + tok + "'. Example: homes:50", NamedTextColor.RED));
+                                  return;
+                              }
+                              maxHomes = Math.min(1000, val);
+                              anyPerkAdded = true;
+                              continue;
+                          }
+                          if (k.equals("ah") || k.equals("auction") || k.equals("auctions") || k.equals("maxah")) {
+                              int val = parsePositiveInt(v, -1);
+                              if (val < 1) {
+                                  sender.sendMessage(Component.text("Invalid ah value in '" + tok + "'. Example: ah:50", NamedTextColor.RED));
+                                  return;
+                              }
+                              maxAuctions = Math.min(1000, val);
+                              anyPerkAdded = true;
+                              continue;
+                          }
+                          if (k.equals("sort") || k.equals("priority") || k.equals("weight")) {
+                              int val = parseNonNegativeInt(v, -1);
+                              if (val < 0) {
+                                  sender.sendMessage(Component.text("Invalid sort value in '" + tok + "'. Use 0–8 (0 = top of TAB).", NamedTextColor.RED));
+                                  return;
+                              }
+                              customSort = Math.min(8, val);
+                              continue;
+                          }
+                          if (k.equals("staff") || k.equals("admin")) {
+                              staff = v.equals("true") || v.equals("yes") || v.equals("on") || v.equals("1");
+                              if (staff) anyPerkAdded = true;
+                              continue;
+                          }
+                          if (k.equals("bold")) {
+                              bold = v.equals("true") || v.equals("yes") || v.equals("on") || v.equals("1");
+                              continue;
+                          }
+                      }
+
+                      sender.sendMessage(Component.text("Unknown advantage '" + tok + "'! Valid options: sins:<n>, homes:<n>, ah:<n>, <n>x, staff, nobold, sort:<0-8>, or a preset (owner, admin, daddy, media, sin, sinner, sinning, immoral).", NamedTextColor.RED));
+                      return;
+                  }
+
+                  int sortWeight = (customSort >= 0) ? customSort : (staff ? 0 : (anyPerkAdded ? 2 : 6));
+                  CustomRank cr = new CustomRank(cleanTitle, parsedColor.asHexString(), parsedColor, bold, sinMult, maxHomes, maxAuctions, staff, sortWeight);
+
+                  playerRanks.remove(uuid);
+                  customRanks.put(uuid, cr);
+                  saveRanks();
+                  refreshBaltopLeader(false);
+                  refreshAllTabAndTags();
+
+                  String perkSummary = cr.hasExtraPerks()
+                          ? (" (" + getSinMultiplier(uuid) + "x Sins, " + getMaxHomes(uuid) + " Homes, " + getMaxAuctions(uuid) + " AH slots" + (staff ? ", Staff" : "") + ")")
+                          : " (Title only — no extra perks)";
+
+                  if (target.isOnline() && target.getPlayer() != null) {
+                      Player online = target.getPlayer();
+                      online.playSound(online.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 0.9f, 1.2f);
+                      if (cr.hasExtraPerks()) {
+                          online.sendMessage(Component.text("✦ You have been granted the ", NamedTextColor.GOLD)
+                                  .append(cr.getPrefixComponent())
+                                  .append(Component.text(" rank!" + perkSummary, NamedTextColor.GOLD)));
+                      } else {
+                          online.sendMessage(Component.text("✦ You have been granted the ", NamedTextColor.GOLD)
+                                  .append(cr.getPrefixComponent())
+                                  .append(Component.text(" title!", NamedTextColor.GOLD)));
+                      }
+                  }
+
+                  sender.sendMessage(Component.text("✦ Added custom rank ", NamedTextColor.GREEN)
+                          .append(cr.getPrefixComponent())
+                          .append(Component.text(" to " + targetName + perkSummary, NamedTextColor.GREEN)));
+              }
+
+              private Rank parsePresetRank(String lower) {
+                  return switch (lower) {
+                      case "owner" -> Rank.OWNER;
+                      case "daddy" -> Rank.DADDY;
+                      case "admin" -> Rank.ADMIN;
+                      case "media" -> Rank.MEDIA;
+                      case "sin" -> Rank.SIN;
+                      case "sinner" -> Rank.SINNER;
+                      case "sinning" -> Rank.SINNING;
+                      case "immoral" -> Rank.IMMORAL;
+                      case "baltop" -> Rank.BALTOP;
+                      default -> null;
+                  };
+              }
+
+              private int parsePositiveInt(String s, int fallback) {
+                  try {
+                      int v = Integer.parseInt(s);
+                      return v >= 1 ? v : fallback;
+                  } catch (NumberFormatException e) {
+                      return fallback;
+                  }
+              }
+
+              private int parseNonNegativeInt(String s, int fallback) {
+                  try {
+                      int v = Integer.parseInt(s);
+                      return v >= 0 ? v : fallback;
+                  } catch (NumberFormatException e) {
+                      return fallback;
+                  }
+              }
+
+              private TextColor parseRankColor(String raw) {
+                  if (raw == null || raw.isBlank()) return null;
+                  String s = raw.trim().toLowerCase(Locale.ROOT).replace('-', '_');
+                  if (s.startsWith("#")) {
+                      TextColor hex = (s.length() == 4) ? TextColor.fromCSSHexString(s) : TextColor.fromHexString(s);
+                      if (hex != null) return hex;
+                  }
+                  if (s.matches("^[0-9a-f]{6}$")) {
+                      TextColor hex = TextColor.fromHexString("#" + s);
+                      if (hex != null) return hex;
+                  }
+                  NamedTextColor named = NamedTextColor.NAMES.value(s);
+                  if (named != null) return named;
+
+                  return switch (s) {
+                      case "pink", "hot_pink", "hotpink" -> TextColor.color(0xFF69B4);
+                      case "dark_pink", "darkpink" -> TextColor.color(0xE03A8C);
+                      case "light_pink", "lightpink" -> TextColor.color(0xFFB6C1);
+                      case "purple" -> TextColor.color(0xA855F7);
+                      case "royal_purple", "royalpurple" -> TextColor.color(0x8A2BE2);
+                      case "magenta" -> TextColor.color(0xFF00FF);
+                      case "orange" -> TextColor.color(0xFF8C00);
+                      case "cyan" -> TextColor.color(0x38BDF8);
+                      case "teal" -> TextColor.color(0x14B8A6);
+                      case "lime", "mint" -> TextColor.color(0x4ADE80);
+                      case "crimson" -> TextColor.color(0xD61F45);
+                      case "coral" -> TextColor.color(0xFB7185);
+                      case "silver" -> TextColor.color(0xCBD5E1);
+                      case "grey" -> NamedTextColor.GRAY;
+                      case "dark_grey", "darkgrey", "darkgray" -> NamedTextColor.DARK_GRAY;
+                      case "darkred" -> NamedTextColor.DARK_RED;
+                      case "darkblue" -> NamedTextColor.DARK_BLUE;
+                      case "darkgreen" -> NamedTextColor.DARK_GREEN;
+                      case "darkaqua" -> NamedTextColor.DARK_AQUA;
+                      case "darkpurple" -> NamedTextColor.DARK_PURPLE;
+                      case "lightpurple" -> NamedTextColor.LIGHT_PURPLE;
+                      default -> null;
+                  };
               }
 
               @Override
@@ -923,11 +1360,19 @@ jobs:
                   if (!sender.isOp() && !sender.hasPermission("strudsranks.admin")) return List.of();
                   List<String> out = new ArrayList<>();
                   if (args.length == 1) {
-                      out.addAll(List.of("set", "remove", "check", "baltop"));
+                      out.addAll(List.of("set", "add", "remove", "check", "baltop"));
                   } else if (args.length == 2 && !args[0].equalsIgnoreCase("baltop")) {
                       for (Player p : Bukkit.getOnlinePlayers()) out.add(p.getName());
                   } else if (args.length == 3 && args[0].equalsIgnoreCase("set")) {
                       out.addAll(List.of("sin", "sinner", "sinning", "immoral", "owner", "daddy", "admin", "media", "default"));
+                  } else if (args[0].equalsIgnoreCase("add")) {
+                      if (args.length == 3) {
+                          out.addAll(List.of("VIP", "MVP", "OG", "KING", "MOD", "HELPER", "CO_OWNER"));
+                      } else if (args.length == 4) {
+                          out.addAll(List.of("pink", "dark_pink", "red", "crimson", "orange", "gold", "yellow", "green", "lime", "aqua", "cyan", "blue", "purple", "light_purple", "white", "gray", "#FF69B4"));
+                      } else if (args.length >= 5) {
+                          out.addAll(List.of("sins:2", "sins:4", "sins:8", "homes:50", "homes:100", "ah:50", "ah:100", "staff", "nobold", "sort:0", "owner", "daddy", "admin", "media", "sin", "sinner", "sinning", "immoral"));
+                      }
                   }
                   String last = args[args.length - 1].toLowerCase(Locale.ROOT);
                   out.removeIf(s -> !s.toLowerCase(Locale.ROOT).startsWith(last));
@@ -936,6 +1381,7 @@ jobs:
 
               private void loadRanks() {
                   playerRanks.clear();
+                  customRanks.clear();
                   if (!file.exists()) {
                       getDataFolder().mkdirs();
                       try { file.createNewFile(); } catch (IOException ignored) {}
@@ -950,6 +1396,29 @@ jobs:
                           }
                       } catch (Exception ignored) {}
                   }
+
+                  if (customFile != null && customFile.exists()) {
+                      YamlConfiguration cCfg = YamlConfiguration.loadConfiguration(customFile);
+                      for (String key : cCfg.getKeys(false)) {
+                          try {
+                              UUID uuid = UUID.fromString(key);
+                              ConfigurationSection sec = cCfg.getConfigurationSection(key);
+                              if (sec == null) continue;
+                              String title = sec.getString("title", "").trim();
+                              if (title.isEmpty()) continue;
+                              String colorStr = sec.getString("color", "#FFFFFF");
+                              TextColor col = parseRankColor(colorStr);
+                              if (col == null) col = NamedTextColor.WHITE;
+                              boolean bold = sec.getBoolean("bold", true);
+                              int sinMult = Math.max(1, sec.getInt("sinMultiplier", Rank.DEFAULT.sinMultiplier));
+                              int maxHomes = Math.max(1, sec.getInt("maxHomes", Rank.DEFAULT.maxHomes));
+                              int maxAuctions = Math.max(1, sec.getInt("maxAuctions", Rank.DEFAULT.maxAuctions));
+                              boolean staff = sec.getBoolean("staff", false);
+                              int sortWeight = Math.max(0, Math.min(8, sec.getInt("tabSortWeight", staff ? 0 : 6)));
+                              customRanks.put(uuid, new CustomRank(title, col.asHexString(), col, bold, sinMult, maxHomes, maxAuctions, staff, sortWeight));
+                          } catch (Exception ignored) {}
+                      }
+                  }
               }
 
               private void saveRanks() {
@@ -958,6 +1427,28 @@ jobs:
                       config.set(entry.getKey().toString(), entry.getValue().name());
                   }
                   try { config.save(file); } catch (IOException e) { getLogger().severe("Failed saving ranks.yml: " + e.getMessage()); }
+
+                  if (customFile != null) {
+                      YamlConfiguration cCfg = new YamlConfiguration();
+                      for (Map.Entry<UUID, CustomRank> entry : customRanks.entrySet()) {
+                          String p = entry.getKey().toString();
+                          CustomRank cr = entry.getValue();
+                          cCfg.set(p + ".title", cr.title());
+                          cCfg.set(p + ".color", cr.color().asHexString());
+                          cCfg.set(p + ".bold", cr.bold());
+                          cCfg.set(p + ".sinMultiplier", cr.sinMultiplier());
+                          cCfg.set(p + ".maxHomes", cr.maxHomes());
+                          cCfg.set(p + ".maxAuctions", cr.maxAuctions());
+                          cCfg.set(p + ".staff", cr.staff());
+                          cCfg.set(p + ".tabSortWeight", cr.tabSortWeight());
+                      }
+                      try {
+                          getDataFolder().mkdirs();
+                          cCfg.save(customFile);
+                      } catch (IOException e) {
+                          getLogger().severe("Failed saving custom_ranks.yml: " + e.getMessage());
+                      }
+                  }
               }
 
               public enum Rank {
@@ -1026,5 +1517,5 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsRanks-1.3.5
-          path: target/StrudsRanks-1.3.5.jar
+          name: StrudsRanks-1.4.0
+          path: target/StrudsRanks-1.4.0.jar
